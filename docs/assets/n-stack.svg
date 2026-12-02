@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <title>N Stack</title>
+  <rect x="4" y="4" width="120" height="120" rx="27" fill="#193735"/>
+  <path d="M25 51h8v44h44v8H25zM38 38h8v44h44v8H38z" fill="#E4AD72"/>
+  <path d="M51 25h52v52H51zM59 33v36h36V33z" fill="#F6F2E6" fill-rule="evenodd"/>
+</svg>

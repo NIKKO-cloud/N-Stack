@@ -1,0 +1,4 @@
+[submodule "vendor/burst-photo"]
+	path = vendor/burst-photo
+	url = https://github.com/martin-marek/hdr-plus-swift.git
+	shallow = true

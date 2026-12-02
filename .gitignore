@@ -1,0 +1,10 @@
+.DS_Store
+deprecated
+releases
+__pycache__/
+.ruff_cache/
+xcuserdata/
+*.xcuserstate
+
+electron/.build/
+electron/node_modules/

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Compare DNGs</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./compare.js"></script>
+</head>
+<body class="compare-window">
+  <header class="compare-header">
+    <div class="compare-side">
+      <div class="slot" id="slot-a">
+        <button id="active-a" class="slot-letter" type="button" aria-label="Select A" aria-pressed="false">A</button>
+        <select id="choose-a" aria-label="Image A"></select>
+      </div>
+    </div>
+    <div class="compare-side">
+      <div class="slot" id="slot-b">
+        <button id="active-b" class="slot-letter" type="button" aria-label="Select B" aria-pressed="true">B</button>
+        <select id="choose-b" aria-label="Image B"></select>
+      </div>
+      <button class="primary" id="export" type="button" disabled data-i18n="export">Export DNG…</button>
+    </div>
+  </header>
+
+  <main class="stage" id="stage">
+    <section class="pane" id="pane-a" aria-label="Image A">
+      <canvas id="canvas-a" tabindex="0"></canvas>
+      <div class="pane-message" id="message-a" role="status" data-i18n="loading">Loading DNG…</div>
+      <button class="edge previous" data-step="-1" aria-label="Previous image" title="Previous image" type="button" hidden>‹</button>
+      <button class="edge next" data-step="1" aria-label="Next image" title="Next image" type="button" hidden>›</button>
+    </section>
+    <section class="pane" id="pane-b" aria-label="Image B">
+      <canvas id="canvas-b" tabindex="0"></canvas>
+      <div class="pane-message" id="message-b" role="status" data-i18n="loading">Loading DNG…</div>
+      <button class="edge previous" data-step="-1" aria-label="Previous image" title="Previous image" type="button" hidden>‹</button>
+      <button class="edge next" data-step="1" aria-label="Next image" title="Next image" type="button" hidden>›</button>
+    </section>
+  </main>
+
+  <footer class="compare-footer">
+    <div class="view-tools">
+      <div class="segmented layout" id="layout" role="group" aria-label="View">
+        <button type="button" data-layout="a" aria-pressed="false">A</button>
+        <button type="button" data-layout="both" aria-pressed="true" data-i18n="sideBySide">Side by side</button>
+        <button type="button" data-layout="b" aria-pressed="false">B</button>
+      </div>
+      <label class="zoom" id="zoom-control">
+        <span data-i18n="zoom">Zoom</span>
+        <select id="zoom" aria-label="Zoom">
+          <option value="fit" data-i18n="fit">Fit</option>
+          <option value="0.5">50%</option>
+          <option value="1">100%</option>
+          <option value="2">200%</option>
+          <option value="4">400%</option>
+          <option value="custom" id="custom-zoom" hidden></option>
+        </select>
+      </label>
+    </div>
+    <div class="export-feedback">
+      <span id="export-status" role="status"></span>
+      <button id="reveal-export" type="button" data-i18n="finder" hidden>Show in Finder</button>
+    </div>
+  </footer>
+  <p class="notice" id="compare-notice" role="status" hidden></p>
+  <p class="notice error" id="compare-error" role="alert" hidden></p>
+</body>
+</html>

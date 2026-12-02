@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>N Stack</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./main.js"></script>
+</head>
+<body class="control-window">
+  <main class="controls">
+    <header class="app-header">
+      <div class="app-heading">
+        <img alt="" width="34" height="34" src="./icon.png">
+        <h1>N Stack</h1>
+      </div>
+      <button id="open-dngs" data-i18n="openDNGs">Open DNGs…</button>
+    </header>
+
+    <section id="drop-zone" class="drop-zone" aria-labelledby="drop-title">
+      <img class="drop-icon" alt="" src="./drop.svg" width="43" height="43">
+      <div class="drop-copy">
+        <h2 id="drop-title" data-i18n="dropTitle">Drop a RAW burst</h2>
+        <p id="job-status" role="status" data-i18n="dropHint">Choose photos or drop a folder.</p>
+        <progress id="job-progress" max="1" hidden></progress>
+      </div>
+      <button class="primary" id="choose-inputs" data-i18n="choose">Choose…</button>
+    </section>
+    <div class="result-row" id="saved-result" hidden>
+      <span class="result-name" id="saved-name"></span>
+      <button id="preview-saved" data-i18n="preview">Preview</button>
+      <button id="reveal-saved" data-i18n="finder">Show in Finder</button>
+    </div>
+    <p class="notice" id="notice" role="status" hidden></p>
+    <p class="notice error" id="error" role="alert" hidden></p>
+
+    <form id="settings" autocomplete="off">
+      <fieldset id="processing-options">
+        <legend class="visually-hidden" data-i18n="settings">Processing settings</legend>
+        <div class="segmented modes">
+          <label><input type="radio" name="mode" value="single" checked><span data-i18n="single">Single DNG</span></label>
+          <label><input type="radio" name="mode" value="compare"><span data-i18n="compare">Compare levels</span></label>
+        </div>
+        <section class="levels">
+          <div id="single-level">
+            <label for="strength" data-i18n="strength">Noise reduction</label>
+            <div class="slider-row">
+              <input id="strength" name="strength" type="range" min="1" max="23" step="1" value="13">
+              <output id="strength-display" for="strength">13</output>
+            </div>
+            <p class="secondary caption" id="level-note"></p>
+          </div>
+          <div id="compare-levels" hidden>
+            <div class="range-row">
+              <label><span data-i18n="from">From</span><input name="from" type="number" min="1" max="22" value="1" step="1"></label>
+              <label><span data-i18n="to">To</span><input name="to" type="number" min="1" max="22" value="22" step="1"></label>
+              <label><span data-i18n="step">Step</span><input name="step" type="number" min="1" max="22" value="4" step="1"></label>
+            </div>
+            <output id="level-plan" class="level-plan" aria-live="polite"></output>
+          </div>
+        </section>
+
+        <div class="settings-list">
+          <label class="setting"><span data-i18n="algorithm">Merging algorithm</span>
+            <select name="algorithm">
+              <option value="Fast" data-i18n="fast">Fast</option>
+              <option value="Higher quality" data-i18n="quality">Higher quality</option>
+            </select>
+          </label>
+          <label id="hq-sharpening-option" class="setting" hidden>
+            <span data-i18n="disableHQSharpening">Disable HQ sharpening</span>
+            <input id="disable-hq-sharpening" type="checkbox">
+          </label>
+          <label class="setting"><span data-i18n="exposure">Exposure control</span>
+            <select name="exposure">
+              <option value="LinearFullRange" data-i18n="linear">Linear, full range</option>
+              <option value="Linear1EV" data-i18n="linearPlus">Linear, +1 EV</option>
+              <option value="Curve0EV" data-i18n="curve">Nonlinear, ±0 EV</option>
+              <option value="Curve1EV" data-i18n="curvePlus">Nonlinear, +1 EV</option>
+              <option value="Off" data-i18n="off">Off</option>
+            </select>
+          </label>
+          <label class="setting"><span data-i18n="tile">Tile size</span>
+            <select name="tile">
+              <option value="Small" data-i18n="small">Small</option>
+              <option value="Medium" data-i18n="medium" selected>Medium</option>
+              <option value="Large" data-i18n="large">Large</option>
+            </select>
+          </label>
+          <label class="setting"><span data-i18n="search">Search distance</span>
+            <select name="search">
+              <option value="Small" data-i18n="small">Small</option>
+              <option value="Medium" data-i18n="medium" selected>Medium</option>
+              <option value="Large" data-i18n="large">Large</option>
+            </select>
+          </label>
+          <label class="setting"><span data-i18n="bitDepth">Output bit depth</span>
+            <select name="bitDepth">
+              <option value="Native" data-i18n="native">Native</option>
+              <option value="16Bit" data-i18n="sixteen">Scale to 16 bit</option>
+            </select>
+          </label>
+        </div>
+      </fieldset>
+    </form>
+  </main>
+</body>
+</html>

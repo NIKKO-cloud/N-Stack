@@ -1,0 +1,174 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { playwright, root } from './test-tools.mjs';
+
+const assets = {
+  'icon.png': 'burstphoto/Assets.xcassets/AppIcon.appiconset/icon_128x128.png',
+  'drop.svg': 'burstphoto/Assets.xcassets/drop_icon.imageset/drop_icon.svg'
+};
+const mime = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.png': 'image/png', '.svg': 'image/svg+xml' };
+
+async function desktopPage(browser) {
+  const page = await browser.newPage({ locale: 'en-US', deviceScaleFactor: 2, viewport: { width: 630, height: 420 } });
+  await page.route('https://burst.test/**', async route => {
+    const filename = new URL(route.request().url()).pathname.slice(1);
+    const contentType = mime[path.extname(filename)];
+    const file = assets[filename] || 'electron/renderer/' + filename;
+    await route.fulfill({ body: await readFile(path.join(root, file)), contentType });
+  });
+  await page.addInitScript(() => {
+    const calls = { frames: [], requests: [], exports: [], concurrent: 0, peak: 0 };
+    window.calls = calls;
+    window.burstPhoto = {
+      comparison: async () => ({ candidates: true, files: Array.from({ length: 4 }, (_, index) => ({ index, level: 2 + index * 4, name: 'Frame ' + index + '.dng' })) }),
+      frame: async (index, reference, viewport) => {
+        calls.concurrent++;
+        calls.peak = Math.max(calls.peak, calls.concurrent);
+        const scale = viewport.zoom ?? Math.min(1, viewport.width / 6000, viewport.height / 4000);
+        const sampleScale = Math.min(scale, 1);
+        const pad = viewport.zoom === null ? 0 : 140 / scale;
+        const rw = Math.min(6000, viewport.width / scale);
+        const rh = Math.min(4000, viewport.height / scale);
+        const x = Math.max(0, Math.floor(viewport.centerX * 6000 - rw / 2 - pad));
+        const y = Math.max(0, Math.floor(viewport.centerY * 4000 - rh / 2 - pad));
+        const pixelWidth = Math.min(6000 - x, Math.ceil(rw + pad * 2) + 2);
+        const pixelHeight = Math.min(4000 - y, Math.ceil(rh + pad * 2) + 2);
+        const width = Math.ceil(pixelWidth * sampleScale);
+        const height = Math.ceil(pixelHeight * sampleScale);
+        calls.frames.push({ index, reference, ...viewport, x, y, pixelWidth, pixelHeight });
+        await new Promise(resolve => setTimeout(resolve, 70));
+        const rgba = new Uint8Array(width * height * 4);
+        for (let row = 0; row < height; row++) {
+          for (let col = 0; col < width; col++) {
+            const at = (row * width + col) * 4;
+            rgba[at] = (x + Math.floor(col / sampleScale)) % 251;
+            rgba[at + 1] = (y + Math.floor(row / sampleScale)) % 241;
+            rgba[at + 2] = 185;
+            rgba[at + 3] = 255;
+          }
+        }
+        calls.concurrent--;
+        return { width, height, sourceWidth: 6000, sourceHeight: 4000, sampleScale, x, y, pixelWidth, pixelHeight, rgba };
+      },
+      export: async index => { calls.exports.push(index); return { name: 'Frame ' + index + '.dng' }; },
+      revealExport: async () => {},
+      onProgress: () => {},
+      onNotice: () => {},
+      chooseInputs: async settings => { calls.requests.push(settings); return { compared: 4 }; },
+      openDNGs: async () => {}
+    };
+  });
+  return page;
+}
+
+test('HQ sharpening preference survives reload, Fast and level 23 averaging', async t => {
+  const browser = await playwright().chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await desktopPage(browser);
+  await page.goto('https://burst.test/index.html');
+  await page.evaluate(() => localStorage.setItem('burst-photo-processing-v1',
+    JSON.stringify({ algorithm: 'Higher quality', strength: 13 })));
+  await page.reload();
+  const checkbox = page.locator('#disable-hq-sharpening');
+  const algorithm = page.locator('[name=algorithm]');
+  const submitGain = async () => {
+    await page.locator('#choose-inputs').click();
+    return page.evaluate(() => window.calls.requests.at(-1).postMergeGain);
+  };
+  assert.equal(await page.getByRole('checkbox', { name: 'Disable HQ sharpening' }).isChecked(), false);
+  assert.equal(await submitGain(), true);
+  await checkbox.check();
+  assert.equal(await submitGain(), false);
+  await page.reload();
+  assert.equal(await checkbox.isChecked(), true);
+  await algorithm.selectOption('Fast');
+  assert.equal(await checkbox.isHidden(), true);
+  assert.equal(await submitGain(), true);
+  await algorithm.selectOption('Higher quality');
+  await page.locator('#strength').press('End');
+  assert.equal(await page.locator('#strength').inputValue(), '23');
+  assert.equal(await checkbox.isHidden(), true);
+  assert.equal(await submitGain(), true);
+  await page.locator('input[value=compare]').check();
+  assert.equal(await checkbox.isVisible(), true);
+  assert.equal(await checkbox.isChecked(), true);
+  assert.equal(await submitGain(), false);
+  await checkbox.uncheck();
+  assert.equal(await submitGain(), true);
+});
+
+test('the web interface works at minimum window size, including range editing and Retina A/B gestures', { timeout: 50_000 }, async t => {
+  const { chromium } = playwright();
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await desktopPage(browser);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('https://burst.test/index.html');
+  await page.locator('input[value=compare]').check();
+  for (const [name, value] of Object.entries({ from: '2', to: '14', step: '4' })) {
+    await page.locator('[name=' + name + ']').fill(value);
+  }
+  assert.equal(await page.locator('#level-plan').textContent(), 'Levels · 2  /  6  /  10  /  14');
+  await page.locator('#choose-inputs').click();
+  await page.waitForFunction(() => window.calls.requests.length === 1);
+  assert.deepEqual(await page.evaluate(() => {
+    const { mode, from, to, step } = window.calls.requests[0];
+    return { mode, from, to, step };
+  }), { mode: 'compare', from: 2, to: 14, step: 4 });
+
+  await page.goto('https://burst.test/compare.html');
+  await page.locator('#choose-a option').nth(3).waitFor({ state: 'attached' });
+  await page.waitForFunction(() => ['a', 'b'].every(side => document.querySelector('#message-' + side).hidden) && window.calls.frames.length >= 2);
+  const button = await page.locator('#export').boundingBox();
+  assert.ok(button.x + button.width <= 630 && button.y < 45);
+  await page.locator('#export').click();
+  await page.locator('#active-a').click();
+  await page.keyboard.press('Meta+s');
+  await page.waitForFunction(() => window.calls.exports.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.calls.exports), [1, 0]);
+
+  const left = page.locator('#canvas-a');
+  const box = await left.boundingBox();
+  const center = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  assert.equal(await left.evaluate(canvas => canvas.width), Math.floor(box.width * 2));
+  await page.locator('#zoom').selectOption('1');
+  const writes = await left.evaluate(async (canvas, point) => {
+    let changes = 0;
+    const observer = new MutationObserver(records => { changes += records.length; });
+    observer.observe(document.querySelector('#custom-zoom'), { childList: true });
+    for (let i = 0; i < 120; i++) {
+      canvas.dispatchEvent(new WheelEvent('wheel', {
+        bubbles: true, cancelable: true, clientX: point.x, clientY: point.y, deltaY: i % 2 === 0 ? -1 : 1
+      }));
+    }
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    observer.disconnect();
+    return changes;
+  }, center);
+  assert.ok(writes <= 1, 'Wheel samples in one animation frame should coalesce their UI updates');
+  await page.locator('#zoom').selectOption('1');
+  await page.mouse.move(center.x, center.y);
+  await left.dispatchEvent('wheel', { deltaY: -Math.log(1.9) / 0.004, clientX: center.x, clientY: center.y });
+  await page.waitForFunction(() => document.querySelector('#custom-zoom').textContent === '190%');
+  await page.mouse.down();
+  await page.mouse.move(center.x + 135, center.y - 100, { steps: 40 });
+  await page.mouse.up();
+  await page.waitForFunction(() => {
+    const crops = window.calls.frames.filter(frame => Math.abs(frame.zoom - 1.9) < 0.001 && frame.centerX < 0.49);
+    return crops.length >= 2 && document.querySelector('#message-b').hidden;
+  });
+  const frames = await page.evaluate(() => window.calls.frames.slice(-2));
+  assert.equal(frames[0].x, frames[1].x);
+  assert.equal(frames[0].y, frames[1].y);
+  assert.equal(await page.evaluate(() => window.calls.peak), 2);
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.locator('#choose-a').inputValue(), '1');
+  await page.locator('#pane-a .next').click();
+  assert.equal(await page.locator('#choose-a').inputValue(), '2');
+  await page.locator('#zoom').selectOption('4');
+  assert.equal(await page.locator('#zoom').inputValue(), '4');
+  assert.deepEqual(errors, []);
+});
