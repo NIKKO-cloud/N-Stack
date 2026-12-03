@@ -144,6 +144,28 @@ private final class PreviewSession {
         guard let index = index, files.indices.contains(index) else { throw WorkerProblem("Choose a DNG first.") }
         return files[index]
     }
+
+    func exportCandidates(to parent: URL) throws -> URL {
+        guard canExportWithoutPreview else { throw WorkerProblem("Select a generated comparison to export all levels.") }
+        let fm = FileManager.default
+        let stage = parent.appendingPathComponent(".n-stack-export-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: stage, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: stage) }
+        for file in files {
+            try fm.copyItem(at: file.url, to: stage.appendingPathComponent(file.url.lastPathComponent))
+        }
+        var number = 1
+        while true {
+            let name = number == 1 ? "N Stack DNGs" : "N Stack DNGs \(number)"
+            let target = parent.appendingPathComponent(name, isDirectory: true)
+            do {
+                try fm.moveItem(at: stage, to: target)
+                return target
+            } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                number += 1
+            }
+        }
+    }
 }
 
 private final class BurstWorker {
@@ -204,7 +226,7 @@ private final class BurstWorker {
             guard !running else { fail(request, WorkerProblem("A burst is already processing.")); return }
             running = true
             if request.op == "analyze" { analyze(request) } else { process(request) }
-        case "open", "preview", "export", "release":
+        case "open", "preview", "export", "exportAll", "release":
             previews.async(group: pending) {
                 do { try autoreleasepool { try self.handlePreview(request) } }
                 catch { self.fail(request, error) }
@@ -219,7 +241,19 @@ private final class BurstWorker {
     }
 
     private func fail(_ request: WorkerRequest, _ error: Error) {
-        wire.send(["id": request.id, "error": BurstRun.failureText(error)])
+        var reply: [String: Any] = ["id": request.id, "error": BurstRun.failureText(error)]
+        switch error {
+        case AlignmentError.invalid_reference: reply["errorCode"] = "burstChanged"
+        case AlignmentError.invalid_static_detail_burst: reply["errorCode"] = "invalidStaticDetail"
+        case AlignmentError.invalid_clean_burst: reply["errorCode"] = "invalidClean"
+        case AlignmentError.invalid_motion_burst: reply["errorCode"] = "invalidMotion"
+        case AlignmentError.less_than_two_images: reply["errorCode"] = "tooFewFrames"
+        case AlignmentError.inconsistent_extensions: reply["errorCode"] = "mixedFormats"
+        case AlignmentError.inconsistent_resolutions: reply["errorCode"] = "mixedDimensions"
+        case AlignmentError.missing_dng_converter: reply["errorCode"] = "missingConverter"
+        default: break
+        }
+        wire.send(reply)
     }
 
     private func metadata(_ files: [ComparisonFile]) -> [[String: Any]] {
@@ -244,10 +278,12 @@ private final class BurstWorker {
 
     private func burstInputs(_ request: WorkerRequest) throws -> [URL] {
         let sources = try inputPaths(request)
-        if sources.count == 1, try sources[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
-            return try burstInputFiles(sources).filter {
+        if sources.count == 1 {
+            let folder = sources[0].resolvingSymlinksInPath()
+            guard try folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { return sources }
+            return try burstInputFiles([folder]).filter {
                 Self.rawExtensions.contains($0.pathExtension.lowercased()) &&
-                    (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                    (try? $0.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
             }
         }
         return try burstInputFiles(sources)
@@ -357,6 +393,14 @@ private final class BurstWorker {
         if request.op == "release" {
             sessions.removeValue(forKey: id)
             send(request, [:])
+            return
+        }
+        if request.op == "exportAll" {
+            guard let path = request.destination, path.hasPrefix("/"), !path.contains("\0") else {
+                throw WorkerProblem("Choose an export folder.")
+            }
+            let target = try session.exportCandidates(to: URL(fileURLWithPath: path, isDirectory: true))
+            send(request, ["path": target.path])
             return
         }
         guard let index = request.index else { throw WorkerProblem("Choose a DNG first.") }

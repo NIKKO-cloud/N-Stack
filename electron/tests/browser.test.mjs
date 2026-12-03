@@ -19,7 +19,7 @@ async function desktopPage(browser) {
     await route.fulfill({ body: await readFile(path.join(root, file)), contentType });
   });
   await page.addInitScript(() => {
-    const calls = { frames: [], requests: [], exports: [], concurrent: 0, peak: 0 };
+    const calls = { frames: [], requests: [], jobs: [], exports: [], picks: 0, concurrent: 0, peak: 0 };
     window.calls = calls;
     window.burstPhoto = {
       comparison: async () => ({ candidates: true, files: Array.from({ length: 4 }, (_, index) => ({ index, level: 2 + index * 4, name: 'Frame ' + index + '.dng' })) }),
@@ -56,7 +56,14 @@ async function desktopPage(browser) {
       revealExport: async () => {},
       onProgress: () => {},
       onNotice: () => {},
-      chooseInputs: async settings => { calls.requests.push(settings); return { compared: 4 }; },
+      onAdviceInvalidated: () => {},
+      chooseInputs: async () => window.cancelPick ? null : { id: 'burst-' + ++calls.picks, name: 'Night walk', count: 1 },
+      runBurst: async job => {
+        calls.jobs.push(job);
+        calls.requests.push(job.settings);
+        if (job.settings.mode === 'auto' && !job.action) return { advice: { id: 'report-' + calls.jobs.length, report: window.report } };
+        return { compared: 4 };
+      },
       openDNGs: async () => {}
     };
   });
@@ -97,6 +104,63 @@ test('HQ sharpening preference survives reload, Fast and level 23 averaging', as
   assert.equal(await submitGain(), false);
   await checkbox.uncheck();
   assert.equal(await submitGain(), true);
+});
+
+test('advice, manual motion and cleaning reuse the selected burst and respect each method’s limits', async t => {
+  const browser = await playwright().chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await desktopPage(browser);
+  await page.goto('https://burst.test/index.html');
+  assert.equal(await page.locator('input[value=auto]').isChecked(), true);
+  await page.evaluate(() => { window.report = {
+    route: 'motionProtectedHQ', frames: 7, confidence: 'moderate', reasons: ['localizedTemporalDisagreement'],
+    referenceName: 'Frame 03.dng', recommendedStrength: 13, comparisonRange: [11, 15],
+    settings: { algorithm: 'Higher quality', motionProtection: true, staticDetail: true, exposure: 'Off', bitDepth: 'Native' },
+    probes: [{ level: 13, noiseRatio: 0.67 }]
+  }; });
+  await page.locator('#choose-inputs').click();
+  await page.locator('#apply-advice').waitFor();
+  assert.match(await page.locator('#advice-title').textContent(), /Motion-safe HQ.*13/);
+  await page.locator('#compare-advice').click();
+  assert.equal(await page.evaluate(() => window.calls.jobs.at(-1).adviceId), 'report-1');
+  await page.evaluate(() => { window.cancelPick = true; });
+  await page.locator('#choose-inputs').click();
+  assert.equal(await page.locator('#advice-result').isVisible(), true);
+  await page.locator('#disable-hq-sharpening').check();
+  assert.equal(await page.locator('#advice-result').isHidden(), true);
+  await page.locator('#run-current').click();
+  await page.locator('#adjust-advice').click();
+  assert.equal(await page.locator('input[value=compare]').isChecked(), true);
+  assert.equal(await page.locator('[name=algorithm]').inputValue(), 'Motion-safe HQ');
+  assert.equal(await page.locator('[name=from]').inputValue(), '11');
+  await page.locator('#run-current').click();
+  const lastJob = () => page.evaluate(() => window.calls.jobs.at(-1));
+  let job = await lastJob();
+  assert.deepEqual([job.id, job.settings.algorithm, job.settings.motionProtection, job.settings.staticDetail, job.settings.postMergeGain],
+    ['burst-1', 'Higher quality', true, true, false]);
+  await page.locator('input[value=single]').check();
+  await page.locator('[name=algorithm]').selectOption('Clean background');
+  await page.locator('#strength').press('End');
+  assert.equal(await page.locator('#static-detail').isHidden(), true);
+  await page.locator('#run-current').click();
+  job = await lastJob();
+  assert.deepEqual([job.settings.algorithm, job.settings.strength, job.settings.motionProtection, job.settings.staticDetail, job.settings.postMergeGain],
+    ['Clean background', 22, false, false, false]);
+  await page.locator('[name=algorithm]').selectOption('Higher quality');
+  await page.locator('#strength').press('End');
+  await page.locator('#run-current').click();
+  assert.equal((await lastJob()).settings.staticDetail, false);
+  await page.locator('[name=algorithm]').selectOption('Motion-safe HQ');
+  assert.equal(await page.locator('#strength').inputValue(), '22');
+  assert.equal(await page.locator('#static-detail').isChecked(), true);
+  await page.locator('input[value=auto]').check();
+  await page.locator('[name=analysisDepth]').selectOption('quick');
+  await page.evaluate(() => { window.report = {route: 'review', confidence:'low', frames:3, reasons:['illuminationChanged'], probes:[]}; });
+  await page.locator('#run-current').click();
+  assert.equal(await page.locator('#advice-title').textContent(), 'Compare manually');
+  assert.equal(await page.locator('#apply-advice').isHidden(), true);
+  assert.equal(await page.locator('#compare-advice').isHidden(), true);
+  assert.equal(await page.evaluate(() => window.calls.picks), 1);
 });
 
 test('the web interface works at minimum window size, including range editing and Retina A/B gestures', { timeout: 50_000 }, async t => {

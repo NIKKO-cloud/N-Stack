@@ -16,7 +16,7 @@ N Stack 的代码直接派生自 **Burst Photo v1.7**。Google 的 HDR+ 论文�
 - **选主帧与多帧模板。** 自动主帧模式在时间中点附近最多五张候选中评估边缘，扣除噪声贡献。包围曝光先看最低曝光组的高光裁切。不一致的粗配准网格可以参考局部中位数模板，估计某帧时把它从模板中排除。模板用于定位，融合从各张原始 RAW 读取。[主帧选择与模板](../burstphoto/merge/BackgroundRecovery.swift)
 - **摆动的树叶与短时遮挡。** `motion` 在有运动证据的轮廓处偏向与主帧相符的观测，让静止背景继续降噪。`clean` 追求不同的拍摄结果。当不同时段的观测支持同一背景时，可以去掉只出现两三帧的飞虫。两种模式都使用实测 RAW。Clean 的眼部保护调用本机 Apple Vision 定位眼区，在该范围内偏向主帧表情。[合成内核](../burstphoto/merge/BackgroundRecovery.metal) · [眼部定位代码](../burstphoto/merge/ReferenceEyes.swift) · [Apple Vision](https://developer.apple.com/documentation/vision/vndetectfacelandmarksrequest)
 - **静态细节的亚像素配准。** 检查梯度能否约束两个方向、附近是否有同样好的匹配，再用第三帧复核位移是否闭合。两个独立采样集合都确认误差下降，才在该块使用修正。文字和建筑角点由局部亮度梯度定位，不需要 OCR、物体识别或生成纹理。[判定与采样内核](../burstphoto/merge/StaticDetail.metal) · [对照实验](static-detail-validation.md)
-- **选档与可复核的建议。** 命令行建议器测量噪声、纹理保留和运动边缘。普通配准融合从五个代表强度试算；对可能适合 23 档平均的序列，还会用相互覆盖的 8×8 RAW 窗口检查各帧、各 Bayer 相位。JSON 报告记录采样区域、触发运动检查的位置与建议依据。缺少可靠观测时可返回人工比较。这个判断是工程阈值，目前没有跨机型标定的正确率。[建议逻辑](../electron/native/BurstAnalysis.swift) · [整帧检查](../electron/native/FullFrameMotion.metal) · [测试场景](../tests/burst_advisor.py)
+- **选档与可复核的建议。** 桌面窗口和命令行共用建议器，测量噪声、纹理保留和运动边缘。普通配准融合从五个代表强度试算；对可能适合 23 档平均的序列，还会用相互覆盖的 8×8 RAW 窗口检查各帧、各 Bayer 相位。JSON 报告记录采样区域、触发运动检查的位置与建议依据。缺少可靠观测时可返回人工比较。这个判断是工程阈值，目前没有跨机型标定的正确率。[建议逻辑](../electron/native/BurstAnalysis.swift) · [整帧检查](../electron/native/FullFrameMotion.metal) · [测试场景](../tests/burst_advisor.py)
 
 ## 怎样理解验证结果
 

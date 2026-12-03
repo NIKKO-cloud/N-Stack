@@ -1,6 +1,6 @@
 # 静态细节亚像素配准
 
-**Refine static detail** 是 Higher quality 和 Motion-safe HQ 的独立开关，默认关闭。下文描述实验使用的 Swift 界面。当前 Electron 应用通过随附的 `burst-analyze --method hq --static-detail` 或 `--method motion --static-detail` 导出相应结果。[使用示例](../README.md)选择 Single DNG 后会得到同一模式、同一主帧、同一强度的开关对照。保留原有运动保护时选择 Motion-safe HQ。输入至少三张 Bayer RAW，降噪强度为 1–22。CLI 的 `hq` 和 `motion-hq` 可追加 `--static-detail`，已有的 `anchor-hq` 也可使用此参数并沿用其四帧最低要求。
+在 Electron 主窗口选择“高质量”或“运动保护 HQ”，可独立勾选“细调静态细节”。该选项默认关闭，需要至少三张不同的 Bayer RAW，适用于 1–22 档。“单张 DNG”保存当前设置的结果，“多档对比”在所选档位上应用相同设置。下文的开关配对实验使用研究用 Swift 界面和 CLI。研究 CLI 的 `hq`、`motion-hq` 和至少四帧的 `anchor-hq` 可加 `--static-detail`。[桌面使用说明](../README.md)
 
 ## 从纹理到实际 DNG
 

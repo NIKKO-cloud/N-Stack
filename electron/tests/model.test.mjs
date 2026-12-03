@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { settingsFor, levelsFor } from '../renderer/model.js';
+import { recommendedSettings, verifiedAdvice } from '../renderer/advice.js';
 import { centered, covers, inspectAt, pan, visiblePixels, zoomAt } from '../renderer/viewport.js';
 import engine from '../engine.cjs';
 
@@ -12,6 +13,20 @@ test('strength ranges follow the start, end, and step and preserve single averag
 });
 
 const source = { sourceWidth: 6000, sourceHeight: 4000 };
+
+test('recommended exports require actual measurements or a full-frame average and preserve the RAW recipe', () => {
+  const settings = { mode: 'compare', strength: 13, algorithm: 'Higher quality', exposure: 'Off',
+    referenceIndex: 0, sourceFingerprint: 'f'.repeat(64), motionProtection: true, postMergeGain: false };
+  const report = { route: 'motionProtectedHQ', settings, reasons: [], recommendedStrength: 11, comparisonRange: [11, 15] };
+  assert.deepEqual(recommendedSettings(report, false), { ...settings, mode: 'single', strength: 11 });
+  assert.deepEqual(recommendedSettings(report, true), { ...settings, mode: 'compare', from: 11, to: 15, step: 1 });
+  assert.equal(recommendedSettings({ ...report, recommendedStrength: undefined }, false), null);
+  assert.equal(recommendedSettings({ ...report, comparisonRange: [11, 11] }, true), null);
+  const old = verifiedAdvice({ ...report, route: 'tripodAverage', recommendedStrength: 23 });
+  assert.equal(old.route, 'review');
+  assert.equal(recommendedSettings(old, false), null);
+  assert.equal(recommendedSettings({ ...report, recommendedStrength: 23 }, false), null);
+});
 const viewport = { ...centered, width: 1000, height: 960 };
 
 test('100 percent uses one source pixel per display pixel and panning clamps at the sensor edge', () => {

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { copyFile, mkdir, readFile, readdir, realpath, rename, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, readdir, realpath, rename, stat, symlink, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 import path from 'node:path';
@@ -177,6 +177,16 @@ test('the packaged Electron app processes files and exports the selected DNG fro
     await selectFiles([path.join(env.photos, 'burst')]);
     const compared = await comparisonWindow(electron, 3, () => main.locator('#choose-inputs').click(), main);
     assert.equal(await compared.locator('#choose-a option').count(), 4);
+    const reserved = path.join(env.output, 'N Stack DNGs');
+    await mkdir(reserved);
+    await writeFile(path.join(reserved, 'keep.txt'), 'existing');
+    await selectFiles([env.output]);
+    await compared.locator('#export-all').click();
+    await compared.locator('#reveal-export').waitFor();
+    const all = await readdir(path.join(env.output, 'N Stack DNGs 2'));
+    assert.equal(all.length, 4);
+    for (const name of all) assertDNG(await readFile(path.join(env.output, 'N Stack DNGs 2', name)));
+    assert.deepEqual(await readdir(reserved), ['keep.txt']);
     await electron.evaluate(({ BrowserWindow }, id) => BrowserWindow.fromId(id).setSize(630, 420),
       await (await electron.browserWindow(compared)).evaluate(win => win.id));
     const button = await compared.locator('#export').boundingBox();
@@ -184,7 +194,7 @@ test('the packaged Electron app processes files and exports the selected DNG fro
     const level6 = path.join(env.output, 'chosen-b.dng');
     await saveAt(level6);
     await compared.locator('#export').click();
-    await compared.locator('#reveal-export').waitFor();
+    await compared.waitForFunction(() => document.querySelector('#export-status').textContent.endsWith('chosen-b.dng'));
     assertDNG(await readFile(level6));
     const level2 = path.join(env.output, 'chosen-a.dng');
     await saveAt(level2);
@@ -279,4 +289,69 @@ test('the packaged Electron app processes files and exports the selected DNG fro
   } finally {
     await electron.close();
   }
+});
+
+test('the desktop advisor exports its measured recipe and rejects a changed burst', { timeout: 100_000 }, async t => {
+  const env = await profile(t, true);
+  const burst = path.join(env.directory, 'tripod');
+  await mkdir(burst);
+  // Pixel-identical frames on distinct paths make the static recommendation deterministic.
+  for (const name of ['a.dng', 'b.dng', 'c.dng']) {
+    await copyFile(path.join(env.photos, 'burst/Frame 01.dng'), path.join(burst, name));
+  }
+  const folderLink = path.join(env.directory, 'Tripod photos');
+  await symlink(burst, folderLink, 'dir');
+  const electron = await playwright()._electron.launch({ executablePath: executable,
+    args: ['--user-data-dir=' + env.userData, '--lang=en-US'], env: env.env });
+  try {
+    const page = await electron.firstWindow();
+    await electron.evaluate(({ dialog }, directory) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] });
+    }, folderLink);
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('burst-photo-processing-v1'))?.mode === 'auto');
+    assert.equal(await page.locator('input[value=auto]').isChecked(), true);
+    await page.locator('#choose-inputs').click();
+    await page.locator('#apply-advice').waitFor();
+    assert.match(await page.locator('#advice-title').textContent(), /23/);
+    await page.locator('#advice-details summary').click();
+    assert.equal(await page.locator('#probe-table tbody tr').count(), 1);
+    const reportPath = path.join(env.output, 'diagnosis.json');
+    await electron.evaluate(({ dialog }, filePath) => {
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath });
+    }, reportPath);
+    await page.locator('#save-report').click();
+    await page.waitForFunction(() => document.querySelector('#notice').textContent.includes('diagnosis.json'));
+    const report = JSON.parse(await readFile(reportPath, 'utf8'));
+    assert.equal(report.fullFrameCheck.changedWindows, 0);
+    assert.equal(report.recommendedStrength, 23);
+    const cli = path.join(bundle, 'Contents/Resources/burst-analyze');
+    const { stdout } = await promisify(execFile)(cli, [burst, '--json'], { env: env.env });
+    const { exported, ...cliReport } = JSON.parse(stdout);
+    assert.deepEqual(exported, []);
+    assert.deepEqual(report, cliReport);
+    await page.locator('#apply-advice').click();
+    await page.locator('#saved-result').waitFor();
+    const name = await page.locator('#saved-name').textContent();
+    assert.ok(name.includes('_merged_avg_ref' + (report.referenceIndex + 1)));
+    assertDNG(await readFile(path.join(env.output, name)));
+
+    await copyFile(path.join(env.photos, 'burst/Frame 02.dng'), path.join(burst, 'c.dng'));
+    await page.locator('#apply-advice').click();
+    await page.locator('#error').waitFor();
+    assert.equal(await page.locator('#advice-result').isHidden(), true);
+
+    await page.locator('input[value=single]').check();
+    await page.locator('[name=algorithm]').selectOption('Clean background');
+    await page.locator('#run-current').click();
+    await page.waitForFunction(() => /four|4/.test(document.querySelector('#error').textContent));
+    await copyFile(path.join(env.photos, 'burst/Frame 03.dng'), path.join(burst, 'd.dng'));
+    await page.locator('#disable-hq-sharpening').check();
+    await page.locator('#run-current').click();
+    await page.waitForFunction(() => document.querySelector('#saved-name').textContent.includes('_clean_no-gain'));
+    await page.locator('[name=algorithm]').selectOption('Motion-safe HQ');
+    await page.locator('#static-detail').check();
+    await page.locator('#run-current').click();
+    await page.waitForFunction(() => document.querySelector('#saved-name').textContent.includes('_motion-hq_static-detail_no-gain'));
+    assertDNG(await readFile(path.join(env.output, await page.locator('#saved-name').textContent())));
+  } finally { await electron.close(); }
 });

@@ -1,6 +1,7 @@
 const { app, BrowserWindow, dialog, ipcMain, Menu, protocol, shell } = require('electron');
 const { existsSync } = require('node:fs');
-const { readFile } = require('node:fs/promises');
+const { readFile, writeFile, rename, rm } = require('node:fs/promises');
+const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const { NativeEngine } = require('./engine.cjs');
 const { productName } = require('./package.json');
@@ -8,7 +9,7 @@ const { productName } = require('./package.json');
 const origin = 'burst-photo://workspace';
 const hidden = process.env.BURST_PHOTO_HIDDEN === '1';
 const staticFiles = new Set(['index.html', 'compare.html', 'style.css', 'main.js', 'compare.js', 'viewport.js',
-  'labels.js', 'model.js', 'icon.png', 'drop.svg']);
+  'labels.js', 'model.js', 'advice.js', 'advice-view.js', 'icon.png', 'drop.svg']);
 const contentTypes = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript',
   '.png': 'image/png', '.svg': 'image/svg+xml' };
 const bundled = path.resolve(__dirname, '..') === process.resourcesPath;
@@ -90,7 +91,7 @@ function managedWindow(page, parent, state, dimensions) {
 function openMain() {
   if (mainWindow && !mainWindow.isDestroyed()) return mainWindow;
   mainWindow = managedWindow('index.html', false, { kind: 'main' }, {
-    width: 568, height: 570, minWidth: 500, minHeight: 490
+    width: 580, height: 690, minWidth: 500, minHeight: 490
   });
   return mainWindow;
 }
@@ -150,7 +151,7 @@ function receive(name, kinds, fn) {
     try {
       return { ok: true, value: await fn(event, state, data) };
     } catch (error) {
-      return { ok: false, error: error.message };
+      return { ok: false, error: error.message, code: error.code };
     }
   });
 }
@@ -163,11 +164,55 @@ function pathsFrom(value) {
   return [...new Set(value)];
 }
 
-async function processBurst(paths, settings) {
+function ensureIdle() {
   if (processing || quitting) throw new Error(text('正在处理另一组照片。', 'Another burst is processing.'));
+}
+
+function selectBurst(state, value) {
+  ensureIdle();
+  const paths = pathsFrom(value);
+  if (!paths.length) throw new Error(text('请选择连拍照片或文件夹。', 'Choose a burst or a folder.'));
+  state.burst = { id: randomUUID(), paths };
+  return { id: state.burst.id, name: path.basename(paths[0]), count: paths.length };
+}
+
+function currentBurst(state, id) {
+  if (!state.burst || state.burst.id !== id) throw new Error(text('请重新选择这组照片。', 'Select this burst again.'));
+  return state.burst;
+}
+
+function currentAdvice(burst, id) {
+  if (!burst.advice || burst.advice.id !== id) throw new Error(text('请重新分析这组照片。', 'Analyze this burst again.'));
+  return burst.advice.report;
+}
+
+async function runBurst(state, request) {
+  ensureIdle();
+  const burst = currentBurst(state, request.id);
+  const paths = burst.paths;
   processing = true;
   try {
     const sourceEngine = getEngine();
+    let settings = request.settings;
+    if (request.action === 'saveRecommended' || request.action === 'compareRecommended') {
+      const { recommendedSettings } = await import('./renderer/advice.js');
+      settings = recommendedSettings(currentAdvice(burst, request.adviceId), request.action === 'compareRecommended');
+      if (!settings) throw new Error(text('请手动选择强度。', 'Choose a strength manually.'));
+    } else if (settings.mode === 'auto') {
+      burst.advice = null;
+      const { verifiedAdvice } = await import('./renderer/advice.js');
+      const report = verifiedAdvice(await sourceEngine.run('analyze', {
+        paths, measureStrengths: settings.analysisDepth !== 'quick', postMergeGain: settings.postMergeGain
+      }, progress => notifyMain('burst:progress', { analysisStage: progress.levelStatus })));
+      burst.advice = { id: randomUUID(), report };
+      return { advice: burst.advice };
+    } else if (request.adviceId) {
+      const recipe = currentAdvice(burst, request.adviceId).settings;
+      if (recipe) {
+        settings = { ...settings, sourceFingerprint: recipe.sourceFingerprint };
+        if (settings.algorithm !== 'Clean background') settings.referenceIndex = recipe.referenceIndex;
+      }
+    }
     const result = await sourceEngine.run('process', { paths, settings }, value => notifyMain('burst:progress', value));
     if (result.savedPath) {
       lastSinglePath = result.savedPath;
@@ -176,20 +221,42 @@ async function processBurst(paths, settings) {
     }
     openComparison(result, sourceEngine);
     return { compared: result.files.length, warnings: result.warnings };
+  } catch (error) {
+    if (error.code === 'burstChanged' && burst.advice) {
+      burst.advice = null;
+      notifyMain('burst:advice-invalidated', burst.id);
+    }
+    throw error;
   } finally {
     processing = false;
   }
 }
 
-receive('choose-inputs', ['main'], async (event, _state, settings) => {
+receive('choose-inputs', ['main'], async (event, state) => {
   const result = await dialog.showOpenDialog(parentWindow(event), {
     title: text('选择连拍照片', 'Choose burst photos'),
     properties: ['openFile', 'openDirectory', 'multiSelections', 'dontAddToRecent']
   });
   if (result.canceled) return null;
-  return processBurst(pathsFrom(result.filePaths), settings);
+  return selectBurst(state, result.filePaths);
 });
-receive('drop-inputs', ['main'], (_event, _state, { files, settings }) => processBurst(pathsFrom(files), settings));
+receive('drop-inputs', ['main'], (_event, state, files) => selectBurst(state, files));
+receive('run-burst', ['main'], (_event, state, request) => runBurst(state, request));
+receive('save-report', ['main'], async (event, state, { id, adviceId }) => {
+  const report = currentAdvice(currentBurst(state, id), adviceId);
+  const result = await dialog.showSaveDialog(parentWindow(event), {
+    title: text('保存诊断报告', 'Save diagnosis report'), defaultPath: 'N Stack - ' + (report.referenceName || 'burst') + '.json',
+    filters: [{ name: 'JSON', extensions: ['json'] }]
+  });
+  if (result.canceled || !result.filePath) return null;
+  const target = result.filePath;
+  const staging = path.join(path.dirname(target), '.n-stack-' + randomUUID());
+  try {
+    await writeFile(staging, JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
+    await rename(staging, target);
+  } finally { await rm(staging, { force: true }); }
+  return path.basename(target);
+});
 receive('open-dngs', ['main', 'compare'], event => chooseDNGs(parentWindow(event)));
 receive('open-dropped', ['compare'], (_event, _state, files) => previewPaths(pathsFrom(files)));
 receive('open-single', ['main'], () => lastSinglePath && previewPaths([lastSinglePath]));
@@ -209,19 +276,27 @@ receive('frame', ['compare'], async (_event, state, { index, reference, viewport
 });
 
 receive('export', ['compare'], async (event, state, index) => {
+  const all = index === 'all';
   const photo = state.files[index];
-  if (quitting || state.exporting || !photo || !Number.isInteger(index)) return null;
+  if (quitting || state.exporting || (all ? !state.candidates : !photo || !Number.isInteger(index))) return null;
   state.exporting = true;
   try {
-    const result = await dialog.showSaveDialog(parentWindow(event), {
-      title: text('导出 DNG', 'Export DNG'),
-      buttonLabel: text('导出', 'Export'),
-      defaultPath: path.join(app.getPath('pictures'), photo.name),
-      filters: [{ name: 'DNG', extensions: ['dng'] }]
-    });
-    if (result.canceled || !result.filePath || quitting) return null;
-    const destination = /\.dng$/i.test(result.filePath) ? result.filePath : result.filePath + '.dng';
-    const write = state.engine.run('export', { session: state.session, index, destination });
+    let destination;
+    if (all) {
+      const result = await dialog.showOpenDialog(parentWindow(event), {
+        title: text('选择全部档位的导出位置', 'Choose a location for all levels'),
+        properties: ['openDirectory', 'createDirectory'], buttonLabel: text('导出全部', 'Export all')
+      });
+      if (!result.canceled) destination = result.filePaths[0];
+    } else {
+      const result = await dialog.showSaveDialog(parentWindow(event), {
+        title: text('导出 DNG', 'Export DNG'), buttonLabel: text('导出', 'Export'),
+        defaultPath: path.join(app.getPath('pictures'), photo.name), filters: [{ name: 'DNG', extensions: ['dng'] }]
+      });
+      if (!result.canceled && result.filePath) destination = /\.dng$/i.test(result.filePath) ? result.filePath : result.filePath + '.dng';
+    }
+    if (!destination || quitting) return null;
+    const write = state.engine.run(all ? 'exportAll' : 'export', { session: state.session, index: all ? undefined : index, destination });
     exportsInProgress.add(write);
     try {
       const saved = await write;

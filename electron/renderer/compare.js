@@ -132,6 +132,8 @@ function measure() {
 }
 
 function updateExport() {
+  byID('export-all').hidden = !generated || files.length < 2;
+  byID('export-all').disabled = saving;
   exportButton.textContent = saving ? t('exporting') : exportLabel(files.length > 1 ? active.toUpperCase() : null);
   exportButton.disabled = !files[selected[active]] || saving || (!generated && (!entry(active)?.overview || mismatch(active)));
   exportButton.title = files[selected[active]]?.name ? files[selected[active]].name + ' · ⌘S' : '';
@@ -381,9 +383,9 @@ function wireInteractions(side) {
   }, { passive: false });
 }
 
-async function exportDNG() {
-  if (exportButton.disabled || saving) return;
-  const index = selected[active];
+async function exportDNG(all = false) {
+  if (saving || (all ? !generated || files.length < 2 : exportButton.disabled)) return;
+  const index = all ? 'all' : selected[active];
   saving = true;
   showMessage('compare-error', '');
   updateExport();
@@ -444,7 +446,8 @@ zoomControl.addEventListener('change', () => {
   else if (zoomControl.value !== 'custom') camera = { ...camera, zoom: Number(zoomControl.value) };
   updateView();
 });
-exportButton.addEventListener('click', exportDNG);
+exportButton.addEventListener('click', () => exportDNG());
+byID('export-all').addEventListener('click', () => exportDNG(true));
 revealExport.addEventListener('click', () => api.revealExport().catch(error => showMessage('compare-error', error.message)));
 window.addEventListener('keydown', event => {
   if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 's') {

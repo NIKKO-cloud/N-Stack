@@ -76,7 +76,7 @@ class NativeEngine {
         item.progress?.(header.result);
       } else {
         this.pending.delete(header.id);
-        if (header.error) item.reject(new Error(header.error));
+        if (header.error) item.reject(Object.assign(new Error(header.error), { code: header.errorCode }));
         else item.resolve(bytes ? { ...header.result, rgba: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length) } : header.result);
       }
     });

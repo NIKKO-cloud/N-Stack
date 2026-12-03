@@ -1,12 +1,20 @@
 # N Stack for macOS
 
-On macOS 13 or later, drag in a RAW burst or choose a folder. Select **Single DNG** or **Compare levels** and set the strength or range in the main window. Install Adobe DNG Converter for NEF and other camera RAW files. A single result is saved to **Pictures/N Stack**.
+Drop a RAW burst or a folder into the main window on macOS 13 or later. Install Adobe DNG Converter to import NEF and other proprietary camera formats.
 
-In the comparison window, choose A and B, use the wheel or pinch to zoom, and drag either picture to pan the pair. **100%** uses one display pixel per image pixel on Retina. The arrow keys and the edges of each pane browse adjacent files. **Space** switches A and B. Select the image to keep and click **Export A DNG…**, **Export B DNG…**, or press **⌘S**. Export finished candidates before closing the window.
+**Auto advice** is the starting view on a new installation. Choose a quick method check or measure candidate strengths. The result shows the reference frame, evidence and any recommended level or range. Save the recommended DNG, compare the suggested levels, or adjust the settings for the current burst. Open **Measurements and reasons** to inspect the trials or save a JSON report. Changing the analysis depth or HQ sharpening requires a new analysis before applying its recommendations.
 
-Select **Higher quality**, then check **Disable HQ sharpening** to skip the final frequency gain in HQ. The app remembers the choice for single DNGs and all comparison levels from 1 to 22. Leaving the box unchecked applies the original HQ sharpening.
+**Single DNG** saves a file in **Pictures/N Stack**. **Compare levels** opens a side-by-side view of the selected range. In either mode you can choose Fast, Higher quality, Motion-safe HQ (at least two distinct Bayer frames), or Clean background (at least four). **Refine static detail** is available with ordinary or motion-protected HQ and needs three distinct Bayer frames. **Disable HQ sharpening** skips the original final frequency gain in any HQ-based method. The manual comparison range is 1–22. Level 23 in ordinary Fast or HQ single output uses an unaligned average.
 
-The macOS package includes a command-line advisor. From Terminal, run `"/path/to/N Stack.app/Contents/Resources/burst-analyze" "/path/to/burst"` for a measured recommendation, or append `--quick` for a method recommendation. Both check the full sensor before recommending level 23 and identify local RAW coordinates when movement rules it out. Add `--no-gain` to evaluate HQ with sharpening disabled.
+Use the mouse wheel or pinch to zoom, drag to pan both previews, and switch to **100%** to see one image pixel per display pixel. Select A or B and press **⌘S** to export. **Export all levels…** saves every completed candidate in a new folder at the chosen location. The current burst stays selected in the main window, so changing a setting and trying again does not require choosing the inputs again.
+
+For scripts the same engine is available through the bundled CLI:
+
+```sh
+analyze="/Applications/N Stack.app/Contents/Resources/burst-analyze"
+"$analyze" "/path/to/burst" --json
+"$analyze" "/path/to/burst" --method motion --static-detail --levels 11-15 --no-gain --export "/path/to/output"
+```
 
 ## Build and verify on macOS
 

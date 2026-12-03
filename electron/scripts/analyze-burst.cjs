@@ -6,27 +6,6 @@ const path = require('node:path');
 const { parseArgs } = require('node:util');
 const { NativeEngine } = require('../engine.cjs');
 
-const modes = {
-  review: '证据不足，手动比较',
-  tripodAverage: '静态平均堆栈',
-  alignedHQ: '配准后 HQ 融合',
-  motionProtectedHQ: 'HQ 加局部运动保护',
-};
-const reasons = {
-  duplicateInputs: '输入中有重复文件', unsupportedCFA: '当前诊断支持 Bayer RAW', smallImage: '画幅太小',
-  missingCalibration: '传感器黑白电平无效', limitedSharpnessEvidence: '缺少可用于比较单帧清晰度的纹理',
-  sharperOrSaferReference: '时间中点附近有清晰度或高光更合适的帧', bracketedExposure: '包围曝光，优先保住高光',
-  captureOrderReference: '按拍摄时间选用了更靠近中点的一帧',
-  noUsableSamples: '采样区没有足够的有效信号', illuminationChanged: '帧间亮度变化明显',
-  insufficientDistributedMatches: '分布在画面不同位置的纹理不足以确定相机位移',
-  partialCameraCoverage: '只在部分帧上可靠地估计了相机位移', stationaryAtMeasuredScales: '采样区域在所测尺度上稳定',
-  localizedTemporalDisagreement: '扣除相机位移后仍有局部运动', alignmentPreferred: '帧间位移或局部差异影响直接平均',
-  repeatableSubpixelFeatures: '静止区域有可重复跟踪的亚像素特征', insufficientComparisonRegions: '缺少可用于比较档位的裁片',
-  inspectTradeoff: '实测裁片无法同时确认噪声、纹理和运动边缘满足筛选条件',
-  incompleteStrengthMeasurements: '部分档位未能完成试算，报告中保留了已完成的测量',
-  averageLosesMeasuredTexture: '平均输出的实测纹理下降',
-  fullFrameCheckIncomplete: '全幅运动复核未完成，需要手动比较',
-};
 const pct = n => n == null ? '—' : (n * 100).toFixed(1) + '%';
 
 async function main(argv) {
@@ -65,17 +44,10 @@ async function main(argv) {
   const engine = new NativeEngine(path.resolve(worker), {...process.env, BURST_PHOTO_OUTPUT_DIR:temporary});
   let session;
   try {
-    const report = await engine.run('analyze', {paths,measureStrengths: !values.quick,postMergeGain: !values['no-gain']});
-    // Older standalone workers can still supply measurements and manual exports.
-    // Their sparse-only average recommendation has no full-frame confirmation.
-    if (report.route === 'tripodAverage' && report.fullFrameCheck?.changedWindows !== 0) {
-      report.route = 'review';
-      report.confidence = 'low';
-      report.reasons = report.reasons.filter(reason => reason !== 'stationaryAtMeasuredScales');
-      report.reasons.push('fullFrameCheckIncomplete');
-      delete report.recommendedStrength;
-      delete report.settings;
-    }
+    const { verifiedAdvice, routeName, reasonText } = await import('../renderer/advice.js');
+    const report = verifiedAdvice(await engine.run('analyze', {
+      paths, measureStrengths: !values.quick, postMergeGain: !values['no-gain']
+    }));
     const exported = [];
     if (values.export) {
       const defaultLevel = method === 'average' ? 23 : report.recommendedStrength;
@@ -110,10 +82,10 @@ async function main(argv) {
       if (result.issue) throw Error(result.issue);
     }
     if (values.json) { console.log(JSON.stringify({...report,exported},null,2)); return; }
-    console.log('建议  ' + modes[report.route]);
+    console.log('建议  ' + routeName(report.route, true));
     if (report.referenceName) console.log('主帧  ' + report.referenceName);
     if (report.settings?.staticDetail) console.log('静止区域可启用亚像素细调');
-    for (const reason of report.reasons) console.log('  · ' + (reasons[reason] ?? reason));
+    for (const reason of report.reasons) console.log('  · ' + reasonText(reason, true));
     if (report.fullFrameCheck) {
       const {comparedFrames, changedWindows, witnesses} = report.fullFrameCheck;
       console.log('全幅 RAW 运动复核  ' + comparedFrames + ' 张与主帧比较，' +
