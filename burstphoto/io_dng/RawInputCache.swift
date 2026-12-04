@@ -40,6 +40,10 @@ enum RawInputCache {
         var name: String { source.deletingPathExtension().lastPathComponent + ".dng" }
     }
 
+    static func matches(_ sources: [URL], prepared: PreparedInputs) -> Bool {
+        (try? sources.map { try entry(for: $0).key }) == prepared.keys
+    }
+
     static func prepare(_ urls: [URL], in workspace: URL, progress: ProcessingProgress) throws -> PreparedInputs {
         guard urls.count >= 2 else { throw AlignmentError.less_than_two_images }
         let ext = urls[0].pathExtension.lowercased()

@@ -64,7 +64,8 @@ func image_url_to_texture(_ url: URL, _ device: MTLDevice) throws -> (MTLTexture
     var green: Int32 = 0
     var capture = [CChar](repeating: 0, count: 48)
     error_code = read_dng_from_disk(url.path, &pixel_bytes, &width, &height, &_mosaic_pattern_width, &white_level, &black_level_from_dng, &masked_areas, &exposure_bias, &ISO_exposure_time, &color_factor_r, &color_factor_g, &color_factor_b, &noise, &green, &pattern, &capture)
-    if (error_code != 0) {throw ImageIOError.load_error}
+    defer { free(pixel_bytes) }
+    guard error_code == 0, let pixels = pixel_bytes else { throw ImageIOError.load_error }
     
     let mosaic_pattern_width = Int(_mosaic_pattern_width)
     
@@ -76,10 +77,9 @@ func image_url_to_texture(_ url: URL, _ device: MTLDevice) throws -> (MTLTexture
     guard let texture = device.makeTexture(descriptor: texture_descriptor) else {throw ImageIOError.metal_error}
     texture.label = url.lastPathComponent
     
-    texture.replace(region: MTLRegionMake2D(0, 0, Int(width), Int(height)), mipmapLevel: 0, withBytes: pixel_bytes!, bytesPerRow: bytes_per_row)
-    
-    
-    free(pixel_bytes!)
+    texture.replace(region: MTLRegionMake2D(0, 0, Int(width), Int(height)), mipmapLevel: 0, withBytes: pixels, bytesPerRow: bytes_per_row)
+    free(pixels)
+    pixel_bytes = nil
 
     // If any masked areas exist, calculate the black levels from it
     black_level_from_masked_area = calculate_black_levels(for: texture, from_masked_areas: &masked_areas, mosaic_pattern_width: mosaic_pattern_width)
@@ -110,12 +110,23 @@ func image_url_to_texture(_ url: URL, _ device: MTLDevice) throws -> (MTLTexture
 typealias LoadedBurstImages = (textures: [MTLTexture], mosaicWidth: Int, whiteLevels: [Int],
                                blackLevels: [[Int]], exposureBias: [Int], exposureTimes: [Double], colorFactors: [[Double]], calibration: [BurstCalibration])
 
-func load_images(_ urls: [URL], keys: [String], textureCache: NSCache<NSString, ImageCacheWrapper>) throws -> LoadedBurstImages {
+func hasMatchingBayerLayout(_ images: LoadedBurstImages) -> Bool {
+    guard images.mosaicWidth == 2, let first = images.calibration.first else { return false }
+    let pattern = first.pattern
+    let colors = (0..<4).map { (pattern >> (3 * $0)) & 7 }.sorted()
+    return colors == [0, 1, 1, 2] && images.calibration.allSatisfy {
+        $0.pattern == pattern && [6, 9].contains($0.greenMask)
+    }
+}
+
+func load_images(_ urls: [URL], keys: [String], textureCache: NSCache<NSString, ImageCacheWrapper>?) throws -> LoadedBurstImages {
     
     var calibration = Array(repeating: BurstCalibration(), count: urls.count)
     var textures_dict: [Int: MTLTexture] = [:]
-    let compute_group = DispatchGroup()
-    let compute_queue = DispatchQueue.global() // this is a concurrent queue to do compute
+    let compute_queue = OperationQueue()
+    compute_queue.qualityOfService = .userInitiated
+    let memoryWorkers = Int(ProcessInfo.processInfo.physicalMemory / (4 * 1024 * 1024 * 1024))
+    compute_queue.maxConcurrentOperationCount = max(1, min(4, memoryWorkers, ProcessInfo.processInfo.activeProcessorCount / 2))
     let access_queue = DispatchQueue(label: "") // this is a serial queue to read/save data thread-safely
     var mosaic_pattern_width: Int?
     var white_level = Array(repeating: 0, count: urls.count)
@@ -126,7 +137,7 @@ func load_images(_ urls: [URL], keys: [String], textureCache: NSCache<NSString, 
     var color_factors = Array(repeating: Array(repeating: 0.0, count: 3), count: urls.count)
 
     for i in 0..<urls.count {
-        if let cachedValue = textureCache.object(forKey: keys[i] as NSString) {
+        if let cachedValue = textureCache?.object(forKey: keys[i] as NSString) {
             print("Loading image " + urls[i].lastPathComponent + " from in-memory cache.")
             access_queue.sync {
                 calibration[i] = cachedValue.calibration
@@ -144,14 +155,14 @@ func load_images(_ urls: [URL], keys: [String], textureCache: NSCache<NSString, 
             }
         } else {
             print("Loading image " + urls[i].lastPathComponent + " from disk.")
-            compute_queue.async(group: compute_group) {
+            compute_queue.addOperation {
                 
                 // asynchronously load texture
                 if let (texture, _mosaic_pattern_width, _white_level, _black_levels, _exposure_bias, _ISO_exposure_time, _color_factors, metadata) = try? image_url_to_texture(urls[i], device) {
                     
                     // thread-safely save the texture
                     access_queue.sync {
-                        textureCache.setObject(ImageCacheWrapper(texture: texture,
+                        textureCache?.setObject(ImageCacheWrapper(texture: texture,
                                                                  mosaic_pattern_width: _mosaic_pattern_width,
                                                                  white_level: _white_level,
                                                                  black_levels: _black_levels,
@@ -159,7 +170,7 @@ func load_images(_ urls: [URL], keys: [String], textureCache: NSCache<NSString, 
                                                                  ISO_exposure_time: _ISO_exposure_time,
                                                                  color_factors: _color_factors, calibration: metadata),
                                                forKey: keys[i] as NSString,
-                                               cost: Int(Float(texture.allocatedSize) / 1000 / 1000))
+                                               cost: texture.allocatedSize)
                         calibration[i] = metadata
                         textures_dict[i] = texture
                         mosaic_pattern_width = _mosaic_pattern_width
@@ -179,7 +190,7 @@ func load_images(_ urls: [URL], keys: [String], textureCache: NSCache<NSString, 
     }
     
     // wait until all the images are loaded
-    compute_group.wait()
+    compute_queue.waitUntilAllOperationsAreFinished()
     
     // convert dict to list
     var textures_list: [MTLTexture] = []

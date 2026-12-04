@@ -46,6 +46,7 @@
           <label><input type="radio" name="mode" value="auto" checked><span data-i18n="advisor">Auto advice</span></label>
           <label><input type="radio" name="mode" value="single"><span data-i18n="single">Single DNG</span></label>
           <label><input type="radio" name="mode" value="compare"><span data-i18n="compare">Compare levels</span></label>
+          <label><input type="radio" name="mode" value="algorithms"><span data-i18n="compareAlgorithms">Compare algorithms</span></label>
         </div>
         <section class="levels" id="manual-levels" hidden>
           <div id="single-level">
@@ -64,7 +65,68 @@
             </div>
             <output id="level-plan" class="level-plan" aria-live="polite"></output>
           </div>
+          <div id="algorithm-level" hidden>
+            <label for="pair-strength" data-i18n="sharedStrength">Shared denoising level</label>
+            <div class="slider-row">
+              <input id="pair-strength" name="pairStrength" type="range" min="1" max="22" step="1" value="13">
+              <output id="pair-strength-display" for="pair-strength">13</output>
+            </div>
+          </div>
         </section>
+
+        <div id="algorithm-pair" hidden>
+          <div class="algorithm-pair">
+            <div class="algorithm-choice">
+              <label for="algorithm-a" data-i18n="algorithmA">Algorithm A</label>
+              <select id="algorithm-a" name="algorithmA" aria-describedby="algorithm-a-hint"></select>
+              <label class="variant-option" id="detail-a-option">
+                <input id="static-detail-a" type="checkbox">
+                <span data-i18n="staticDetail">Refine static detail (3+ Bayer frames)</span>
+              </label>
+              <p id="algorithm-a-hint" class="secondary caption" hidden></p>
+            </div>
+            <div class="algorithm-choice">
+              <label for="algorithm-b" data-i18n="algorithmB">Algorithm B</label>
+              <select id="algorithm-b" name="algorithmB" aria-describedby="algorithm-b-hint"></select>
+              <label class="variant-option" id="detail-b-option">
+                <input id="static-detail-b" type="checkbox">
+                <span data-i18n="staticDetail">Refine static detail (3+ Bayer frames)</span>
+              </label>
+              <p id="algorithm-b-hint" class="secondary caption" hidden></p>
+            </div>
+          </div>
+          <div class="variant-settings">
+            <div class="variant-row variant-heading">
+              <span></span><span id="variant-a">A</span><span id="variant-b">B</span>
+            </div>
+            <div class="variant-row">
+              <span id="variant-sharpening" data-i18n="disableHQSharpening">Disable HQ sharpening</span>
+              <input id="disable-hq-sharpening-a" type="checkbox" aria-labelledby="variant-sharpening variant-a">
+              <input id="disable-hq-sharpening-b" type="checkbox" aria-labelledby="variant-sharpening variant-b">
+            </div>
+            <div class="variant-row">
+              <span id="variant-exposure" data-i18n="exposure">Exposure control</span>
+              <select name="exposureA" aria-labelledby="variant-exposure variant-a"></select>
+              <select name="exposureB" aria-labelledby="variant-exposure variant-b"></select>
+            </div>
+            <div class="variant-row">
+              <span id="variant-tile" data-i18n="tile">Tile size</span>
+              <select name="tileA" aria-labelledby="variant-tile variant-a"></select>
+              <select name="tileB" aria-labelledby="variant-tile variant-b"></select>
+            </div>
+            <div class="variant-row">
+              <span id="variant-search" data-i18n="search">Search distance</span>
+              <select name="searchA" aria-labelledby="variant-search variant-a"></select>
+              <select name="searchB" aria-labelledby="variant-search variant-b"></select>
+            </div>
+            <div class="variant-row">
+              <span id="variant-bit-depth" data-i18n="bitDepth">Output bit depth</span>
+              <select name="bitDepthA" aria-labelledby="variant-bit-depth variant-a"></select>
+              <select name="bitDepthB" aria-labelledby="variant-bit-depth variant-b"></select>
+            </div>
+          </div>
+          <p id="algorithm-pair-note" class="notice" role="status" hidden data-i18n="differentAlgorithms">Change the algorithm or at least one processing setting on either side.</p>
+        </div>
 
         <div class="settings-list">
           <label class="setting" id="analysis-options"><span data-i18n="analysis">Analysis</span>

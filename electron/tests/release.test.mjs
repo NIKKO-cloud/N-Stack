@@ -108,6 +108,46 @@ test('NEF conversion persists across a restarted worker and protects its convert
   assert.deepEqual(cold.inodes, warm.inodes);
 });
 
+test('the worker retains measured RAW for export and discards it after the source revision changes', { timeout: 50_000 }, async t => {
+  const env = await profile(t, true);
+  const burst = path.join(env.directory, 'tripod-cache');
+  await mkdir(burst);
+  for (const name of ['a.dng', 'b.dng', 'c.dng']) {
+    await copyFile(path.join(env.photos, 'burst/Frame 01.dng'), path.join(burst, name));
+  }
+  const native = new engine.NativeEngine(worker, env.env);
+  let log = '';
+  native.child.stderr.on('data', chunk => { log += chunk; });
+  try {
+    const stages = [];
+    const advice = await native.run('analyze', { paths: [burst] }, event => {
+      stages.push(event.preliminaryRoute || event.levelStatus);
+    });
+    assert.equal(advice.recommendedStrength, 23);
+    assert.ok(stages.indexOf('tripodAverage') >= 0 && stages.indexOf('tripodAverage') < stages.indexOf('Measuring level 23'));
+    const rendered = await native.run('process', { paths: [burst], settings: advice.settings });
+    assertDNG(await readFile(rendered.savedPath));
+    await native.run('release', { session: rendered.session });
+
+    const aligned = { ...defaults, mode: 'algorithms',
+      algorithmPair: [{ algorithm: 'Higher quality', staticDetail: false }, { algorithm: 'Motion-safe HQ', staticDetail: false }] };
+    for (const strength of [11, 17]) {
+      const result = await native.run('process', { paths: [burst], settings: { ...aligned, strength } });
+      await native.run('release', { session: result.session });
+    }
+    await copyFile(path.join(env.photos, 'burst/Frame 02.dng'), path.join(burst, 'c.dng'));
+    await assert.rejects(native.run('process', { paths: [burst], settings: advice.settings }), { code: 'burstChanged' });
+    const fresh = await native.run('process', { paths: [burst], settings: aligned });
+    await native.run('release', { session: fresh.session });
+  } finally {
+    await native.close();
+  }
+  assert.equal((log.match(/Reused measured RAW output/g) || []).length, 1);
+  assert.equal((log.match(/Reused HQ fusion for the algorithm pair/g) || []).length, 3);
+  assert.equal((log.match(/Loading image .+ from disk/g) || []).length, 6);
+  assert.equal((log.match(/Loading image .+ from in-memory cache/g) || []).length, 6);
+});
+
 test('abandoned comparison workspaces are reclaimed while a live worker keeps its lease', { timeout: 55_000 }, async t => {
   const env = await profile(t, true);
   const native = new engine.NativeEngine(worker, env.env);
@@ -354,4 +394,121 @@ test('the desktop advisor exports its measured recipe and rejects a changed burs
     await page.waitForFunction(() => document.querySelector('#saved-name').textContent.includes('_motion-hq_static-detail_no-gain'));
     assertDNG(await readFile(path.join(env.output, await page.locator('#saved-name').textContent())));
   } finally { await electron.close(); }
+});
+
+test('fixed-level A/B comparison exports both algorithms on the same RAW reference', { timeout: 80_000 }, async t => {
+  const env = await profile(t, true);
+  const burst = path.join(env.photos, 'burst');
+  const native = new engine.NativeEngine(worker, env.env);
+  const electron = await playwright()._electron.launch({ executablePath: executable,
+    args: ['--user-data-dir=' + env.userData, '--lang=en-US'], env: env.env });
+  try {
+    const main = await electron.firstWindow();
+    await electron.evaluate(({ dialog }, filePaths) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths });
+    }, [burst]);
+    await main.locator('input[value=algorithms]').check();
+    await main.locator('#algorithm-a').selectOption('Fast');
+    await main.locator('#pair-strength').press('End');
+    await main.locator('[name=exposureA]').selectOption('Off');
+    await main.locator('[name=exposureB]').selectOption('Linear1EV');
+    await main.locator('[name=searchB]').selectOption('Large');
+    await main.locator('[name=tileB]').selectOption('Small');
+    await main.locator('[name=bitDepthB]').selectOption('16Bit');
+    await main.locator('#disable-hq-sharpening-b').check();
+    const [comparison] = await Promise.all([
+      electron.waitForEvent('window', { timeout: 25_000 }),
+      main.locator('#choose-inputs').click()
+    ]);
+    await comparison.locator('#name-b').waitFor();
+    assert.equal(await comparison.locator('#name-a').textContent(), 'Fast · Level 22');
+    assert.equal(await comparison.locator('#name-b').textContent(), 'Motion-safe HQ · Level 22');
+    assert.match(await comparison.locator('#name-b').getAttribute('title'), /Linear, \+1 EV/);
+    assert.equal(await comparison.locator('#choose-a').isHidden(), true);
+    await comparison.locator('[data-layout=a]').click();
+    await comparison.locator('#canvas-a').focus();
+    await comparison.keyboard.press('Space');
+    assert.equal(await comparison.locator('#pane-b').isVisible(), true);
+    await comparison.locator('[data-layout=both]').click();
+    await comparison.locator('#zoom').selectOption('1');
+    await comparison.locator('#message-a').waitFor({ state: 'hidden' });
+    await comparison.locator('#message-b').waitFor({ state: 'hidden' });
+    await electron.evaluate(({ dialog }, directory) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] });
+    }, env.output);
+    await comparison.getByRole('button', { name: 'Export both DNGs…' }).click();
+    await comparison.locator('#reveal-export').waitFor();
+    const destination = path.join(env.output, 'N Stack DNGs');
+    const exported = await readdir(destination);
+    assert.equal(exported.length, 2);
+    const previews = [];
+    for (const motionProtection of [false, true]) {
+      const name = exported.find(file => motionProtection ? file.includes('_q22_motion-hq_no-gain') : file.includes('_f22'));
+      const exportPath = path.join(destination, name);
+      assertDNG(await readFile(exportPath));
+      const opened = await native.run('open', { paths: [exportPath] });
+      const inPair = await native.run('preview', { session: opened.session, index: 0, viewport: view });
+      const settings = { ...defaults, algorithm: motionProtection ? 'Higher quality' : 'Fast',
+        strength: 22, motionProtection, postMergeGain: !motionProtection,
+        exposure: motionProtection ? 'Linear1EV' : 'Off', bitDepth: motionProtection ? '16Bit' : 'Native',
+        tile: motionProtection ? 'Small' : 'Medium', search: motionProtection ? 'Large' : 'Medium' };
+      const single = await native.run('process', { paths: [burst], settings });
+      const alone = await native.run('preview', { session: single.session, index: 0, viewport: view });
+      assert.deepEqual(inPair.rgba, alone.rgba);
+      previews.push(inPair.rgba);
+      await native.run('release', { session: opened.session });
+      await native.run('release', { session: single.session });
+    }
+    assert.notDeepEqual(previews[0], previews[1]);
+
+    const settings = { ...defaults, mode: 'algorithms', referenceIndex: 0,
+      algorithmPair: [{ algorithm: 'Fast', staticDetail: false }, { algorithm: 'Clean background', staticDetail: false }] };
+    await assert.rejects(native.run('process', { paths: [burst], settings: { ...settings, strength: 23 } }), /1 to 22/);
+    await assert.rejects(native.run('process', { paths: [burst], settings }), /four distinct/);
+    await copyFile(path.join(burst, 'Frame 03.dng'), path.join(burst, 'Frame 04.dng'));
+    const clean = await native.run('process', { paths: [burst], settings });
+    assert.equal(clean.files.length, 2);
+    assert.deepEqual(clean.files.map(file => file.level), [13, 13]);
+    const names = clean.files.map(file => file.name.split('_merged_')[0]);
+    assert.equal(names[0], names[1]);
+    assert.match(clean.files[1].name, /_q13_clean/);
+    await native.run('release', { session: clean.session });
+  } finally {
+    await native.close();
+    await electron.close();
+  }
+});
+
+test('same-method A/B keeps both files, reuses compatible fusion and shows each exposure', { timeout: 60_000 }, async t => {
+  const env = await profile(t, true);
+  const paths = [path.join(env.photos, 'burst')];
+  const native = new engine.NativeEngine(worker, env.env);
+  let log = '';
+  native.child.stderr.on('data', chunk => { log += chunk; });
+  try {
+    const hq = { algorithm: 'Higher quality', staticDetail: false };
+    const settings = { ...defaults, mode: 'algorithms', exposure: 'LinearFullRange' };
+    const compare = (a, b) => native.run('process', { paths, settings: { ...settings, algorithmPair: [a, b] } });
+    const preview = (session, index, reference = index) =>
+      native.run('preview', { session, index, reference, viewport: view });
+    await assert.rejects(compare(hq, { ...hq, search: 'Invalid' }), /Invalid processing settings/);
+    await assert.rejects(compare({ ...hq, exposure: 'Off' }, { ...hq, exposure: 'Off', bitDepth: '16Bit' }), /Choose two different/);
+
+    const geometry = await compare(hq, { ...hq, search: 'Large' });
+    assert.deepEqual(geometry.files.map(file => file.name.slice(-6)), ['_A.dng', '_B.dng']);
+    const exported = await native.run('exportAll', { session: geometry.session, destination: env.output });
+    assert.deepEqual((await readdir(exported.path)).sort(), geometry.files.map(file => file.name).sort());
+    await native.run('release', { session: geometry.session });
+
+    const exposure = await compare(hq, { ...hq, exposure: 'Linear1EV', bitDepth: '16Bit' });
+    const first = await preview(exposure.session, 0);
+    const second = await preview(exposure.session, 1, 0);
+    const byItself = await preview(exposure.session, 1);
+    assert.deepEqual(second.rgba, byItself.rgba);
+    assert.notDeepEqual(first.rgba, second.rgba);
+    await native.run('release', { session: exposure.session });
+  } finally {
+    await native.close();
+  }
+  assert.equal((log.match(/Reused merged RAW before applying output settings/g) || []).length, 1);
 });

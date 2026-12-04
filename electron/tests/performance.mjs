@@ -48,7 +48,7 @@ try {
   }
   const residentMiB = () => Math.round(Number(execFileSync('ps', ['-o', 'rss=', '-p', String(run.child.pid)], { encoding: 'utf8' })) / 1024);
   const activeMiB = residentMiB();
-  await delay(2100);
+  await delay(4500);
   const idleMiB = residentMiB();
   await run.run('release', { session });
   console.log(JSON.stringify({ fixture: '24 MP Bayer DNG', cases: samples.length,

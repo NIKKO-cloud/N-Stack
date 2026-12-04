@@ -12,6 +12,7 @@ enum AlignmentError: Error {
     case invalid_clean_burst
     case invalid_static_detail_burst
     case invalid_motion_burst
+    case unsupported_algorithm_pair
     case missing_dng_converter
     case non_bayer_exposure_bracketing
 }
@@ -93,12 +94,21 @@ struct MergedRAW {
     let white: Int32
 }
 
+private func copyPairBase(_ source: MTLTexture, to destination: MTLTexture) throws {
+    guard let command = command_queue.makeCommandBuffer(), let copy = command.makeBlitCommandEncoder()
+    else { throw ImageIOError.metal_error }
+    destination.label = source.label
+    copy.copy(from: source, to: destination)
+    copy.endEncoding()
+    command.commit()
+}
+
 /// Main function of the burst photo app.
 func renderBurstRAW(inputs: PreparedInputs, progress: ProcessingProgress, merging_algorithm: String = "Fast", tile_size: String = "Medium", search_distance: String = "Medium", noise_reduction: Double = 13.0, exposure_control: String = "LinearFullRange", output_bit_depth: String = "Native", cacheMergedTexture: Bool = true, shared: BurstIntermediates? = nil, recovery: BackgroundRecovery = .off, staticDetail: Bool = false, postMergeGain: Bool = true, referenceIndex: Int? = nil) throws -> MergedRAW {
     // Maximum size for the caches
     let textureCacheMaxSizeMB: Double = min(10_000.0,
                                             0.15 * Double(ProcessInfo.processInfo.physicalMemory) / 1000.0 / 1000.0)
-    textureCache.totalCostLimit = Int(textureCacheMaxSizeMB)
+    textureCache.totalCostLimit = Int(textureCacheMaxSizeMB * 1_000_000)
     
     // measure execution time
     let t0 = DispatchTime.now().uptimeNanoseconds
@@ -151,11 +161,8 @@ func renderBurstRAW(inputs: PreparedInputs, progress: ProcessingProgress, mergin
         case .motion: minimumFrames = 2
         default: minimumFrames = 4
         }
-        let pattern = images.calibration[0].pattern
-        let colors = (0..<4).map { (pattern >> (3 * $0)) & 7 }.sorted()
-        guard mosaic_pattern_width == 2, colors == [0, 1, 1, 2], (1...22).contains(noise_reduction),
-              textures.count >= minimumFrames, Set(inputs.keys).count == textures.count,
-              images.calibration.allSatisfy({ $0.pattern == pattern && [6, 9].contains($0.greenMask) })
+        guard hasMatchingBayerLayout(images), (1...22).contains(noise_reduction),
+              textures.count >= minimumFrames, Set(inputs.keys).count == textures.count
         else {
             if staticDetail { throw AlignmentError.invalid_static_detail_burst }
             throw requestedRecovery.invalidBurst
@@ -210,8 +217,14 @@ func renderBurstRAW(inputs: PreparedInputs, progress: ProcessingProgress, mergin
     let final_texture: MTLTexture
     let skipsHQGain = !postMergeGain && merging_algorithm == "Higher quality" && noise_reduction != 23
     let current_settings = String(exposure_control == "Off" && uniform_exposure) + merging_algorithm + String(noise_reduction) + tile_size + String(search_distance) + requestedRecovery.rawValue + String(ref_idx) + inputs.keys.joined(separator: ".") + (staticDetail ? "-static-detail" : "") + (skipsHQGain ? "-no-gain" : "")
-    if last_texture != nil && last_settings == current_settings {
-        final_texture = copy_texture(last_texture!)
+    let fusionReuse = shared?.fusionReuse ?? .none
+    if let shared, fusionReuse == .beforeOutput, let base = shared.pairBase {
+        final_texture = base
+        shared.pairBase = nil
+        print("Reused merged RAW before applying output settings.")
+        DispatchQueue.main.async { progress.int += 80_000_000 }
+    } else if fusionReuse == .none, let cached = last_texture, last_settings == current_settings {
+        final_texture = copy_texture(cached)
         DispatchQueue.main.async { progress.int += Int(80_000_000) }
     } else {
         
@@ -219,10 +232,11 @@ func renderBurstRAW(inputs: PreparedInputs, progress: ProcessingProgress, mergin
         let final_texture_descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: textures[ref_idx].width, height: textures[ref_idx].height, mipmapped: false)
         final_texture_descriptor.usage = [.shaderRead, .shaderWrite]
         final_texture_descriptor.storageMode = .private
-        guard let allocated = device.makeTexture(descriptor: final_texture_descriptor) else { throw ImageIOError.metal_error }
+        let reusedHQ = shared?.hqPadding == nil ? nil : shared?.pairBase
+        guard let allocated = reusedHQ ?? device.makeTexture(descriptor: final_texture_descriptor) else { throw ImageIOError.metal_error }
         final_texture = allocated
         final_texture.label = "Final Texture"
-        fill_with_zeros(final_texture)
+        if reusedHQ == nil { fill_with_zeros(final_texture) }
         
         let hotpixel_weight_texture: MTLTexture
         if noise_reduction != 23, let cached = shared?.hotPixels {
@@ -243,10 +257,29 @@ func renderBurstRAW(inputs: PreparedInputs, progress: ProcessingProgress, mergin
         if noise_reduction == 23.0 {
             try calculate_temporal_average(progress: progress, mosaic_pattern_width: mosaic_pattern_width, exposure_bias: exposure_bias, white_level: white_level[ref_idx], black_level: black_level, uniform_exposure: uniform_exposure, color_factors: color_factors, textures: textures, hotpixel_weight_texture: hotpixel_weight_texture, final_texture: final_texture)
         } else if merging_algorithm == "Higher quality" {
-            try align_merge_frequency_domain(progress: progress, ref_idx: ref_idx, mosaic_pattern_width: mosaic_pattern_width, search_distance: search_distance_dict[search_distance]!, tile_size: tile_size_dict[tile_size]!, noise_reduction: noise_reduction, uniform_exposure: uniform_exposure, exposure_bias: exposure_bias, white_level: white_level[ref_idx], black_level: black_level, color_factors: color_factors, textures: textures, hotpixel_weight_texture: hotpixel_weight_texture, final_texture: final_texture, shared: shared, cleaner: clean, staticDetail: staticDetail, postMergeGain: postMergeGain)
+            if let shared, reusedHQ != nil, let padding = shared.hqPadding {
+                clean?.geometry.padding = padding
+                clean?.geometry.fields = shared.hqMotionFields
+                shared.pairBase = nil
+                shared.hqMotionFields.removeAll()
+                print("Reused HQ fusion for the algorithm pair.")
+                DispatchQueue.main.async { progress.int += 80_000_000 }
+            } else {
+                try align_merge_frequency_domain(progress: progress, ref_idx: ref_idx, mosaic_pattern_width: mosaic_pattern_width, search_distance: search_distance_dict[search_distance]!, tile_size: tile_size_dict[tile_size]!, noise_reduction: noise_reduction, uniform_exposure: uniform_exposure, exposure_bias: exposure_bias, white_level: white_level[ref_idx], black_level: black_level, color_factors: color_factors, textures: textures, hotpixel_weight_texture: hotpixel_weight_texture, final_texture: final_texture, shared: shared, cleaner: clean, staticDetail: staticDetail, postMergeGain: postMergeGain)
+                // Motion protection and exposure adjustment mutate the result.
+                if let shared, shared.sharesHQBase, shared.hqPadding != nil,
+                   let base = device.makeTexture(descriptor: final_texture_descriptor) {
+                    try copyPairBase(final_texture, to: base)
+                    shared.pairBase = base
+                }
+            }
             if let clean = clean, clean.mode != .off && clean.mode != .guideOnly && clean.mode != .anchorOnly { try clean.apply(to: final_texture, hotPixels: hotpixel_weight_texture) }
         } else {
             try align_merge_spatial_domain(progress: progress, ref_idx: ref_idx, mosaic_pattern_width: mosaic_pattern_width, search_distance: search_distance_dict[search_distance]!, tile_size: tile_size_dict[tile_size]!, noise_reduction: noise_reduction, uniform_exposure: uniform_exposure, exposure_bias: exposure_bias, black_level: black_level, color_factors: color_factors, textures: textures, hotpixel_weight_texture: hotpixel_weight_texture, final_texture: final_texture, shared: shared)
+        }
+        if let shared, fusionReuse == .beforeOutput, let base = device.makeTexture(descriptor: final_texture_descriptor) {
+            try copyPairBase(final_texture, to: base)
+            shared.pairBase = base
         }
         if cacheMergedTexture {
             last_texture = copy_texture(final_texture)
@@ -297,13 +330,20 @@ func renderBurstRAW(inputs: PreparedInputs, progress: ProcessingProgress, mergin
                      white: scale_to_16bit ? Int32(white_level_scaled) : -1)
 }
 
-func perform_denoising(inputs: PreparedInputs, progress: ProcessingProgress, merging_algorithm: String = "Fast", tile_size: String = "Medium", search_distance: String = "Medium", noise_reduction: Double = 13.0, exposure_control: String = "LinearFullRange", output_bit_depth: String = "Native", out_dir: String, workspace: URL, cacheMergedTexture: Bool = true, shared: BurstIntermediates? = nil, recovery: BackgroundRecovery = .off, staticDetail: Bool = false, postMergeGain: Bool = true, referenceIndex: Int? = nil, convertOutput: Bool = true) throws -> URL {
+func perform_denoising(inputs: PreparedInputs, progress: ProcessingProgress, merging_algorithm: String = "Fast", tile_size: String = "Medium", search_distance: String = "Medium", noise_reduction: Double = 13.0, exposure_control: String = "LinearFullRange", output_bit_depth: String = "Native", out_dir: String, workspace: URL, cacheMergedTexture: Bool = true, shared: BurstIntermediates? = nil, recovery: BackgroundRecovery = .off, staticDetail: Bool = false, postMergeGain: Bool = true, referenceIndex: Int? = nil, convertOutput: Bool = true, retained: MergedRAW? = nil, outputSuffix: String = "", validateSource: (() throws -> Void)? = nil) throws -> URL {
     let started = DispatchTime.now().uptimeNanoseconds
-    let raw = try renderBurstRAW(inputs: inputs, progress: progress, merging_algorithm: merging_algorithm,
+    let raw = try retained ?? renderBurstRAW(inputs: inputs, progress: progress, merging_algorithm: merging_algorithm,
         tile_size: tile_size, search_distance: search_distance, noise_reduction: noise_reduction,
         exposure_control: exposure_control, output_bit_depth: output_bit_depth, cacheMergedTexture: cacheMergedTexture,
         shared: shared, recovery: recovery, staticDetail: staticDetail, postMergeGain: postMergeGain, referenceIndex: referenceIndex)
-    let out_filename = raw.filename
+    if retained != nil {
+        print("Reused measured RAW output.")
+        DispatchQueue.main.async {
+            progress.includes_conversion = false
+            progress.int = 100_000_000
+        }
+    }
+    let out_filename = outputSuffix.isEmpty ? raw.filename : String(raw.filename.dropLast(4)) + outputSuffix + ".dng"
     let fileManager = FileManager.default
     let outputDirectory = URL(fileURLWithPath: out_dir, isDirectory: true)
     let out_url = outputDirectory.appendingPathComponent(out_filename)
@@ -323,6 +363,7 @@ func perform_denoising(inputs: PreparedInputs, progress: ProcessingProgress, mer
         staged = converted.appendingPathComponent(out_filename)
         guard (try staged.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) > 0 else { throw AlignmentError.conversion_failed }
     }
+    try validateSource?()
     try publishDNG(staged, at: out_url)
     print("Total processing time for", inputs.keys.count, "images: ", Float(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000_000)
     return out_url

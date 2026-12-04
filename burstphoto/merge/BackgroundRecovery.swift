@@ -30,7 +30,7 @@ enum BackgroundRecovery: String {
 }
 
 final class CleanGeometry {
-  let store = BurstIntermediates()
+  var fields = [FrameAlignmentKey: TileAlignment]()
   var padding = SIMD2<Int32>(repeating: 0)
 }
 
@@ -217,7 +217,7 @@ final class BackgroundCleaner {
 
   init(
     _ images: LoadedBurstImages, urls: [URL], mode: BackgroundRecovery, exposure: [Int],
-    defaultReference: Int
+    defaultReference: Int, fixedReference: Int? = nil
   ) throws {
     self.images = images
     self.mode = mode
@@ -227,19 +227,20 @@ final class BackgroundCleaner {
     let bracketed = exposure.contains { $0 != exposure[0] }
     minimumSupport = bracketed ? Int32(urls.count / 2 + 1) : 3
     let candidates = referenceCandidates(order, exposure: exposure)
+    let scoreReference = fixedReference == nil && (mode == .auto || mode == .anchorOnly || mode.usesGuide)
     var models = [Sensor]()
     var scores = [Int: (sharpness: Float, clipped: Float)]()
     for i in urls.indices {
       let m = images.calibration[i]
       guard var model = burstSensor(images, i) else { throw mode.invalidBurst }
-      if m.shot.min() <= 0
-        || ((mode == .auto || mode == .anchorOnly || mode.usesGuide) && candidates.contains(i))
-      {
+      if m.shot.min() <= 0 || (scoreReference && candidates.contains(i)) {
         scores[i] = sampleSensor(images.textures[i], m, &model)
       }
       models.append(model)
     }
-    if mode == .auto || mode == .anchorOnly || mode.usesGuide {
+    if let fixedReference {
+      reference = fixedReference
+    } else if scoreReference {
       reference = chooseReference(candidates, scores: scores, bracketed: bracketed, fallback: defaultReference)
     } else {
       reference = defaultReference
@@ -358,7 +359,7 @@ final class BackgroundCleaner {
     let n = order.count
     let anchor = order.firstIndex(of: reference)!
     let fields = order.map {
-      geometry.store.fields[FrameAlignmentKey(frame: $0, reference: reference, pass: .frequency(3))]
+      geometry.fields[FrameAlignmentKey(frame: $0, reference: reference, pass: .frequency(3))]
     }
     guard let first = fields.compactMap({ $0 }).first,
       fields.enumerated().allSatisfy({ $0.offset == anchor || $0.element != nil })

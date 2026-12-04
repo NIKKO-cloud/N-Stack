@@ -1,11 +1,12 @@
 import { clamp } from './model.js';
-import { exportLabel, levelLabel, localize, sideLabel, t } from './labels.js';
+import { algorithmLabel, exportLabel, levelLabel, localize, sideLabel, t } from './labels.js';
 import { centered, covers, inspectAt, pan, visiblePixels, zoomAt } from './viewport.js';
 
 localize();
 const api = window.burstPhoto;
 const byID = id => document.getElementById(id);
 const exportButton = byID('export');
+const exportAll = byID('export-all');
 const exportStatus = byID('export-status');
 const revealExport = byID('reveal-export');
 const zoomControl = byID('zoom');
@@ -37,6 +38,8 @@ const panels = Object.fromEntries(sides.map(side => {
 
 let files = [];
 let generated = false;
+let fixedPair = false;
+let separateExposure = false;
 let active = 'b';
 let layout = 'both';
 const selected = { a: 0, b: 1 };
@@ -55,7 +58,7 @@ function showMessage(id, message) {
   element.hidden = !message;
 }
 
-function key(index, reference) { return index + '/' + reference; }
+function key(index, reference) { return index + '/' + (separateExposure ? index : reference); }
 
 function referenceIndex() {
   if (layout !== 'b' || entries.get(key(selected.a, selected.a))?.overview) return selected.a;
@@ -132,8 +135,8 @@ function measure() {
 }
 
 function updateExport() {
-  byID('export-all').hidden = !generated || files.length < 2;
-  byID('export-all').disabled = saving;
+  exportAll.hidden = !generated || files.length < 2;
+  exportAll.disabled = saving;
   exportButton.textContent = saving ? t('exporting') : exportLabel(files.length > 1 ? active.toUpperCase() : null);
   exportButton.disabled = !files[selected[active]] || saving || (!generated && (!entry(active)?.overview || mismatch(active)));
   exportButton.title = files[selected[active]]?.name ? files[selected[active]].name + ' · ⌘S' : '';
@@ -284,7 +287,7 @@ function selectSide(side) {
 
 function canStep(side, direction) {
   const next = selected[side] + direction;
-  return files.length > 1 && next >= 0 && next < files.length;
+  return !fixedPair && files.length > 1 && next >= 0 && next < files.length;
 }
 
 function step(side, direction) {
@@ -408,6 +411,10 @@ async function initialize() {
   const session = await api.comparison();
   files = session.files;
   generated = session.candidates;
+  const pair = session.algorithmPair;
+  fixedPair = pair?.length === 2 && files.length === 2;
+  separateExposure = fixedPair && pair[0].exposure !== pair[1].exposure;
+  if (fixedPair) exportAll.textContent = t('exportBoth');
   if (files.length < 2) {
     selected.b = 0;
     active = layout = 'a';
@@ -418,14 +425,41 @@ async function initialize() {
   }
   byID('layout').setAttribute('aria-label', t('view'));
   zoomControl.setAttribute('aria-label', t('zoom'));
-  for (const side of sides) {
+  for (const [index, side] of sides.entries()) {
     const panel = panels[side];
-    panel.pick.replaceChildren(...files.map(file => {
-      const label = file.level === null ? file.name : levelLabel(file.level);
-      const option = new Option(label, file.index);
-      option.title = file.name;
-      return option;
-    }));
+    if (fixedPair) {
+      const recipe = pair[index];
+      const other = pair[1 - index];
+      const label = [algorithmLabel(recipe.algorithm), levelLabel(files[index].level)];
+      const exposureLabels = { Off: 'off', LinearFullRange: 'linear', Linear1EV: 'linearPlus',
+        Curve0EV: 'curve', Curve1EV: 'curvePlus' };
+      const parameters = [
+        ['postMergeGain', recipe.algorithm === 'Fast' ? '' : t(recipe.postMergeGain ? 'gainOn' : 'gainOff')],
+        ['exposure', t('exposure') + ' · ' + t(exposureLabels[recipe.exposure])],
+        ['tile', t('tile') + ' · ' + t(recipe.tile.toLowerCase())],
+        ['search', t('search') + ' · ' + t(recipe.search.toLowerCase())],
+        ['bitDepth', t('bitDepth') + ' · ' + t(recipe.bitDepth === 'Native' ? 'native' : 'sixteen')]
+      ];
+      if (recipe.staticDetail) label.push(t('referenceDetail'));
+      else if (other.staticDetail && recipe.algorithm === other.algorithm) label.push(t('detailOff'));
+      const name = byID('name-' + side);
+      name.title = [...label, ...parameters.map(([, value]) => value).filter(Boolean)].join('\n');
+      if (recipe.algorithm === other.algorithm && recipe.staticDetail === other.staticDetail) {
+        const firstDifference = parameters.find(([field]) => recipe[field] !== other[field]);
+        if (firstDifference) label.push(firstDifference[1]);
+      }
+      name.textContent = label.join(' · ');
+      name.hidden = false;
+      panel.pick.hidden = true;
+      panel.element.setAttribute('aria-labelledby', name.id);
+    } else {
+      panel.pick.replaceChildren(...files.map(file => {
+        const label = file.level === null ? file.name : levelLabel(file.level);
+        const option = new Option(label, file.index);
+        option.title = file.name;
+        return option;
+      }));
+    }
     wireInteractions(side);
   }
   showMessage('compare-notice', session.issue);
@@ -447,7 +481,7 @@ zoomControl.addEventListener('change', () => {
   updateView();
 });
 exportButton.addEventListener('click', () => exportDNG());
-byID('export-all').addEventListener('click', () => exportDNG(true));
+exportAll.addEventListener('click', () => exportDNG(true));
 revealExport.addEventListener('click', () => api.revealExport().catch(error => showMessage('compare-error', error.message)));
 window.addEventListener('keydown', event => {
   if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 's') {
@@ -459,7 +493,9 @@ window.addEventListener('keydown', event => {
       ['INPUT', 'SELECT', 'TEXTAREA'].includes(event.target.tagName)) return;
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
     event.preventDefault();
-    step(active, event.key === 'ArrowLeft' ? -1 : 1);
+    const previous = event.key === 'ArrowLeft';
+    if (fixedPair) selectSide(previous ? 'a' : 'b');
+    else step(active, previous ? -1 : 1);
   } else if (event.code === 'Space' && files.length > 1 && event.target.tagName !== 'BUTTON') {
     event.preventDefault();
     if (!event.repeat) selectSide(active === 'a' ? 'b' : 'a');

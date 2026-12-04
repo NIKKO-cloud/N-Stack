@@ -6,6 +6,8 @@
 
 RAW burst stacking for macOS. Merge a burst into a mosaic DNG, compare denoising strengths side by side, and inspect local motion before choosing a result. [Desktop usage and build instructions in English](electron/README.md)
 
+[下载 macOS 版](https://github.com/NIKKO-cloud/N-Stack/releases/latest)
+
 ## 选择处理方式
 
 | 拍摄情况 | 可以先试 | 看图时留意 |
@@ -20,9 +22,10 @@ RAW burst stacking for macOS. Merge a burst into a mosaic DNG, compare denoising
 
 N Stack 适用于 macOS 13 或更新版本。拖入同一次连拍的 RAW、一个文件夹，或点击“选择”。DNG 可直接处理，NEF、ARW 等格式需先安装 Adobe DNG Converter。[Adobe DNG Converter](https://helpx.adobe.com/camera-raw/using/adobe-dng-converter.html)
 
-1. **自动建议。** 首次打开时默认推荐算法并试算强度。结果列出主帧、推荐方法和有测量支持的档位。在“查看测量与判断依据”中可以检查暗部噪声、纹理响应、运动边缘或保存 JSON 报告。只想先看算法时，可选“快速判断算法”。
+1. **自动建议。** 首次打开时默认推荐算法并试算强度。测量时先显示初步算法和主帧，完成后给出有测量支持的档位。在“查看测量与判断依据”中可以检查暗部噪声、纹理响应、运动边缘或保存 JSON 报告。只想看算法时，可选“快速判断算法”。
 2. **保存或放大比较。** 点“保存推荐 DNG”写入“图片/N Stack”。若有一段推荐范围，点“比较 … 档”打开联动预览；选 100% 看边缘，导出 A、B 或全部档位。批量导出的 DNG 放在所选位置的新子文件夹里。
 3. **自己决定。** 点“手动选档”可沿用建议的主帧，自选强度；也可直接切换到“单张 DNG”或“多档对比”。用“合成这组”或“比较这组”可重复处理，无需再选照片。运动保护、短时遮挡清理和静态细调使用 1–22 档；Fast 和普通 HQ 的单张模式另有 23 档静态平均。HQ、运动保护和清理均可关闭 HQ 末端锐化。
+4. **同档对比算法。** 切换到“算法对比”，从 1–22 档选一个共用档位。A、B 各自设置算法、静态细调、HQ 锐化、曝光、对齐块大小、搜索距离和输出位深。也可以两边选同一种算法，只改一项参数。两张图共用原始连拍与主帧，并可单独或一起导出。若选了“清理短时遮挡”，两边都使用清理模式选出的主帧。
 
 <img src="docs/assets/desktop-advice.png" width="460" alt="九帧模拟摆叶的桌面诊断结果，推荐运动保护 HQ 第 13 档，可比较 13–15 档">
 

@@ -203,10 +203,12 @@ async function runBurst(state, request) {
       const { verifiedAdvice } = await import('./renderer/advice.js');
       const report = verifiedAdvice(await sourceEngine.run('analyze', {
         paths, measureStrengths: settings.analysisDepth !== 'quick', postMergeGain: settings.postMergeGain
-      }, progress => notifyMain('burst:progress', { analysisStage: progress.levelStatus })));
+      }, progress => notifyMain('burst:progress', {
+        analysisStage: progress.levelStatus, preliminaryRoute: progress.preliminaryRoute, referenceName: progress.referenceName
+      })));
       burst.advice = { id: randomUUID(), report };
       return { advice: burst.advice };
-    } else if (request.adviceId) {
+    } else if (settings.mode === 'compare' && request.adviceId) {
       const recipe = currentAdvice(burst, request.adviceId).settings;
       if (recipe) {
         settings = { ...settings, sourceFingerprint: recipe.sourceFingerprint };
@@ -262,7 +264,7 @@ receive('open-dropped', ['compare'], (_event, _state, files) => previewPaths(pat
 receive('open-single', ['main'], () => lastSinglePath && previewPaths([lastSinglePath]));
 receive('reveal-single', ['main'], () => { if (lastSinglePath) shell.showItemInFolder(lastSinglePath); });
 receive('comparison', ['compare'], (_event, state) => ({
-  files: state.files, candidates: state.candidates, issue: state.issue
+  files: state.files, candidates: state.candidates, issue: state.issue, algorithmPair: state.algorithmPair
 }));
 
 receive('frame', ['compare'], async (_event, state, { index, reference, viewport }) => {
@@ -284,7 +286,8 @@ receive('export', ['compare'], async (event, state, index) => {
     let destination;
     if (all) {
       const result = await dialog.showOpenDialog(parentWindow(event), {
-        title: text('选择全部档位的导出位置', 'Choose a location for all levels'),
+        title: state.algorithmPair ? text('选择两张 DNG 的导出位置', 'Choose a location for both DNGs') :
+          text('选择全部档位的导出位置', 'Choose a location for all levels'),
         properties: ['openDirectory', 'createDirectory'], buttonLabel: text('导出全部', 'Export all')
       });
       if (!result.canceled) destination = result.filePaths[0];

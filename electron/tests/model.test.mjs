@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { settingsFor, levelsFor } from '../renderer/model.js';
+import { algorithmPairFor, settingsFor, levelsFor } from '../renderer/model.js';
 import { recommendedSettings, verifiedAdvice } from '../renderer/advice.js';
 import { centered, covers, inspectAt, pan, visiblePixels, zoomAt } from '../renderer/viewport.js';
 import engine from '../engine.cjs';
@@ -10,6 +10,18 @@ test('strength ranges follow the start, end, and step and preserve single averag
   assert.deepEqual(levelsFor(settingsFor({ mode: 'compare', from: 16, to: 4, step: -1 })), [16]);
   assert.deepEqual(levelsFor(settingsFor({ mode: 'compare', from: '', to: 6, step: 2 })), [1, 3, 5]);
   assert.deepEqual(levelsFor(settingsFor({ mode: 'single', strength: 23 })), [23]);
+});
+
+test('A/B accepts a single effective parameter difference and rejects inactive controls', () => {
+  const same = { algorithmA: 'Higher quality', algorithmB: 'Higher quality' };
+  assert.equal(algorithmPairFor(settingsFor(same)), null);
+  for (const difference of [{ postMergeGainB: false }, { exposureB: 'Off' },
+    { tileB: 'Large' }, { searchB: 'Large' }, { bitDepthB: '16Bit' }, { staticDetailB: true }]) {
+    assert.ok(algorithmPairFor(settingsFor({ ...same, ...difference })));
+  }
+  assert.equal(algorithmPairFor(settingsFor({ ...same, exposure: 'Off', bitDepthB: '16Bit' })), null);
+  assert.equal(algorithmPairFor(settingsFor({ algorithmA: 'Fast', algorithmB: 'Fast',
+    staticDetailB: true, postMergeGainB: false })), null);
 });
 
 const source = { sourceWidth: 6000, sourceHeight: 4000 };

@@ -25,7 +25,33 @@ private struct WorkerProblem: LocalizedError {
     var errorDescription: String? { message }
 }
 
+struct PairSettings: Codable {
+    let algorithm: String
+    let staticDetail: Bool
+    let tile: String?
+    let search: String?
+    let exposure: String?
+    let bitDepth: String?
+    let postMergeGain: Bool?
+
+    func resolved(using defaults: WorkerSettings) throws -> MergeRecipe {
+        let exposure = exposure ?? defaults.exposure
+        let bitDepth = bitDepth ?? defaults.bitDepth
+        let settings = MergeRecipe(algorithm: algorithm, staticDetail: staticDetail,
+            tile: tile ?? defaults.tile, search: search ?? defaults.search,
+            exposure: exposure, bitDepth: exposure == "Off" ? "Native" : bitDepth,
+            postMergeGain: algorithm == "Fast" || (postMergeGain ?? defaults.postMergeGain ?? true))
+        guard ["Fast", "Higher quality", "Motion-safe HQ", "Clean background"].contains(algorithm),
+              !staticDetail || ["Higher quality", "Motion-safe HQ"].contains(algorithm),
+              tile_size_dict[settings.tile] != nil, search_distance_dict[settings.search] != nil,
+              WorkerSettings.exposures.contains(exposure), ["Native", "16Bit"].contains(bitDepth)
+        else { throw WorkerProblem("Invalid processing settings for algorithm A or B.") }
+        return settings
+    }
+}
+
 struct WorkerSettings: Codable {
+    static let exposures = ["Off", "LinearFullRange", "Linear1EV", "Curve0EV", "Curve1EV"]
     var mode: String
     var strength: Int
     let from: Int
@@ -42,29 +68,41 @@ struct WorkerSettings: Codable {
     var postMergeGain: Bool?
     var referenceIndex: Int?
     var sourceFingerprint: String?
+    var algorithmPair: [PairSettings]?
 
     func options() throws -> BurstOptions {
         let sizes = ["Small", "Medium", "Large"]
-        guard ["single", "compare"].contains(mode), (1...23).contains(strength),
+        guard ["single", "compare", "algorithms"].contains(mode), (1...23).contains(strength),
               (1...22).contains(from), (from...22).contains(to), (1...22).contains(step),
-              ["Fast", "Higher quality", "Clean background"].contains(algorithm), sizes.contains(tile), sizes.contains(search),
-              ["Off", "LinearFullRange", "Linear1EV", "Curve0EV", "Curve1EV"].contains(exposure),
+              sizes.contains(tile), sizes.contains(search),
+              Self.exposures.contains(exposure),
               ["Native", "16Bit"].contains(bitDepth) else { throw WorkerProblem("Invalid processing settings.") }
-        let compare = mode == "compare"
-        let selected = compare ? NoiseRange(start: from, end: to, step: step).levels : [strength]
+        let selected = mode == "compare" ? NoiseRange(start: from, end: to, step: step).levels : [strength]
         let motion = motionProtection ?? false
         let detail = staticDetail ?? false
         let gain = postMergeGain ?? true
-        guard !(motion || detail) || algorithm == "Higher quality",
-              !selected.contains(23) || !(motion || detail || !gain || algorithm == "Clean background"),
-              gain || algorithm != "Fast",
-              referenceIndex.map({ $0 >= 0 && algorithm != "Clean background" }) ?? true,
-              sourceFingerprint.map({ $0.count == 64 }) ?? true
-        else { throw WorkerProblem("These options require an aligned HQ strength of 1 to 22. Clean background chooses its own reference.") }
-        return BurstOptions(levels: selected, staticDetail: detail, compare: compare,
+        guard referenceIndex.map({ $0 >= 0 }) ?? true, sourceFingerprint.map({ $0.count == 64 }) ?? true
+        else { throw WorkerProblem("Invalid burst reference.") }
+        var resolvedPair: [MergeRecipe]?
+        if mode == "algorithms" {
+            guard (1...22).contains(strength), let pair = algorithmPair, pair.count == 2
+            else { throw WorkerProblem("Choose two different algorithm settings and one denoising level from 1 to 22.") }
+            let variants = try pair.map { try $0.resolved(using: self) }
+            guard variants[0] != variants[1]
+            else { throw WorkerProblem("Choose two different algorithm settings and one denoising level from 1 to 22.") }
+            resolvedPair = variants
+        } else {
+            guard algorithmPair == nil, ["Fast", "Higher quality", "Clean background"].contains(algorithm),
+                  !(motion || detail) || algorithm == "Higher quality",
+                  !selected.contains(23) || !(motion || detail || !gain || algorithm == "Clean background"),
+                  gain || algorithm != "Fast", referenceIndex == nil || algorithm != "Clean background"
+            else { throw WorkerProblem("These options require an aligned HQ strength of 1 to 22. Clean background chooses its own reference.") }
+        }
+        return BurstOptions(levels: selected, staticDetail: detail, compare: mode != "single",
                             algorithm: motion ? "Motion-safe HQ" : algorithm, tile: tile, search: search,
                             exposure: exposure, bitDepth: bitDepth, compareWithOriginal: false,
-                            referenceIndex: referenceIndex, sourceFingerprint: sourceFingerprint, postMergeGain: gain)
+                            referenceIndex: referenceIndex, sourceFingerprint: sourceFingerprint, postMergeGain: gain,
+                            algorithmPair: resolvedPair)
     }
 }
 
@@ -133,11 +171,11 @@ private final class PreviewSession {
     let renderer: DNGRenderer
     var viewed = [Int: URL]()
 
-    init(_ files: [ComparisonFile], candidates: BurstFiles?, resources: DNGRenderer.Resources) {
+    init(_ files: [ComparisonFile], candidates: BurstFiles?, resources: DNGRenderer.Resources, matchExposure: Bool) {
         self.files = files
         canExportWithoutPreview = candidates != nil
         renderer = DNGRenderer(documents: PreviewDocuments(urls: files.map(\.url), candidates: candidates),
-                               resources: resources)
+                               resources: resources, matchReferenceAppearance: matchExposure)
     }
 
     func file(at index: Int?) throws -> ComparisonFile {
@@ -146,7 +184,7 @@ private final class PreviewSession {
     }
 
     func exportCandidates(to parent: URL) throws -> URL {
-        guard canExportWithoutPreview else { throw WorkerProblem("Select a generated comparison to export all levels.") }
+        guard canExportWithoutPreview else { throw WorkerProblem("Select a generated comparison to export all results.") }
         let fm = FileManager.default
         let stage = parent.appendingPathComponent(".n-stack-export-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: stage, withIntermediateDirectories: false)
@@ -173,12 +211,24 @@ private final class BurstWorker {
     private let previews = DispatchQueue(label: "photo.burst.worker.preview", qos: .userInitiated)
     private let pending = DispatchGroup()
     private var sessions = [String: PreviewSession]()
+    private let workCache = BurstWorkCache()
     private lazy var previewResources = DNGRenderer.Resources()
     private lazy var previewIdle: DispatchSourceTimer = {
         let timer = DispatchSource.makeTimerSource(queue: previews)
         timer.setEventHandler { [weak self] in self?.previewResources.reclaim() }
         timer.resume()
         return timer
+    }()
+    private lazy var memoryPressure: DispatchSourceMemoryPressure = {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            let event = self.memoryPressure.data
+            BurstRun.queue.async { self.workCache.memoryPressure(event) }
+            self.previews.async { self.previewResources.memoryPressure(event) }
+        }
+        source.resume()
+        return source
     }()
     private var running = false
 
@@ -192,6 +242,7 @@ private final class BurstWorker {
 
     func serve() {
         BurstFiles.recover()
+        _ = memoryPressure
         initialize_xmp_sdk()
         DispatchQueue.global(qos: .utility).async {
             let decoder = JSONDecoder()
@@ -247,6 +298,7 @@ private final class BurstWorker {
         case AlignmentError.invalid_static_detail_burst: reply["errorCode"] = "invalidStaticDetail"
         case AlignmentError.invalid_clean_burst: reply["errorCode"] = "invalidClean"
         case AlignmentError.invalid_motion_burst: reply["errorCode"] = "invalidMotion"
+        case AlignmentError.unsupported_algorithm_pair: reply["errorCode"] = "invalidAlgorithmPair"
         case AlignmentError.less_than_two_images: reply["errorCode"] = "tooFewFrames"
         case AlignmentError.inconsistent_extensions: reply["errorCode"] = "mixedFormats"
         case AlignmentError.inconsistent_resolutions: reply["errorCode"] = "mixedDimensions"
@@ -262,9 +314,10 @@ private final class BurstWorker {
         }
     }
 
-    private func makeSession(_ files: [ComparisonFile], candidates: BurstFiles?, issue: String? = nil) -> [String: Any] {
+    private func makeSession(_ files: [ComparisonFile], candidates: BurstFiles?, issue: String? = nil,
+                             matchExposure: Bool = true) -> [String: Any] {
         let id = UUID().uuidString
-        sessions[id] = PreviewSession(files, candidates: candidates, resources: previewResources)
+        sessions[id] = PreviewSession(files, candidates: candidates, resources: previewResources, matchExposure: matchExposure)
         return ["session": id, "files": metadata(files), "candidates": candidates != nil, "issue": (issue as Any? ?? NSNull())]
     }
 
@@ -312,7 +365,12 @@ private final class BurstWorker {
                 try self.prepareMetal()
                 let inputs = try self.burstInputs(request)
                 let advice = try BurstAnalysis.run(inputs, measure: request.measureStrengths ?? true,
-                                                   gain: request.postMergeGain ?? true) { stage in
+                                                   gain: request.postMergeGain ?? true, cache: self.workCache,
+                                                   preliminary: { report in
+                    self.wire.send(["id": request.id, "event": "progress", "result": [
+                        "preliminaryRoute": report.route, "referenceName": (report.referenceName as Any?) ?? NSNull()
+                    ]])
+                }) { stage in
                     self.wire.send(["id": request.id, "event": "progress", "result": ["levelStatus": stage]])
                 }
                 guard let response = try JSONSerialization.jsonObject(with: JSONEncoder().encode(advice)) as? [String: Any]
@@ -351,7 +409,12 @@ private final class BurstWorker {
                 try self.prepareMetal()
                 let output = ProcessInfo.processInfo.environment["BURST_PHOTO_OUTPUT_DIR"]
                     .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? BurstRun.outputDirectory
-                return try BurstRun.process(inputs, options: options, progress: progress, outputDirectory: output)
+                let pair = options.algorithmPair
+                let variants = try pair.map { try JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) }
+                let burst = try BurstRun.process(inputs, options: options, progress: progress, outputDirectory: output,
+                                                 cache: self.workCache)
+                return (burst: burst, variants: variants, generated: options.presentsComparison,
+                        matchExposure: pair?.first?.exposure == pair?.last?.exposure)
             }
             DispatchQueue.main.async {
                 self.running = false
@@ -360,13 +423,15 @@ private final class BurstWorker {
                 case .failure(let error):
                     self.fail(request, error)
                     self.pending.leave()
-                case .success(let burst):
+                case .success(let processed):
                     let warnings = self.status(progress)["warnings"] ?? []
                     self.previews.async {
                         // Compare results live with their session. A single finished DNG remains in Pictures.
-                        let generated = request.settings?.mode == "compare"
-                        var reply = self.makeSession(burst.files, candidates: generated ? burst.temporary : nil, issue: burst.issue)
-                        if !generated { reply["savedPath"] = burst.files.first?.url.path }
+                        let burst = processed.burst
+                        var reply = self.makeSession(burst.files, candidates: processed.generated ? burst.temporary : nil,
+                            issue: burst.issue, matchExposure: processed.matchExposure)
+                        if !processed.generated { reply["savedPath"] = burst.files.first?.url.path }
+                        reply["algorithmPair"] = processed.variants
                         reply["warnings"] = warnings
                         self.send(request, reply)
                         self.pending.leave()
@@ -420,7 +485,7 @@ private final class BurstWorker {
         }
         guard let area = try request.viewport?.area() else { throw WorkerProblem("Invalid preview area.") }
         let reference = try session.file(at: request.reference ?? index)
-        defer { previewIdle.schedule(deadline: .now() + .milliseconds(1600), leeway: .milliseconds(100)) }
+        defer { previewIdle.schedule(deadline: .now() + .seconds(4), leeway: .milliseconds(250)) }
         let frame = try session.renderer.renderRaster(file.url, reference: reference.url, in: area)
         session.viewed[index] = frame.fileURL
         let rect = frame.pixels

@@ -1,8 +1,8 @@
 {
   "name": "n-stack",
   "productName": "N Stack",
-  "version": "2.1.0",
-  "description": "Compare noise reduction levels from a RAW burst.",
+  "version": "2.3.0",
+  "description": "Stack and compare RAW burst photos.",
   "license": "GPL-3.0-only",
   "type": "module",
   "main": "main.cjs",

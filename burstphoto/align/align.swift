@@ -27,13 +27,56 @@ struct TileAlignment {
     let layout: TileInfo
 }
 
-// Confined to one serial burst with fixed input order and processing options.
-// The reusable result is a small tile-vector grid, not a full warped frame.
+struct FrequencyPhaseKey: Hashable {
+    let alignment: FrameAlignmentKey
+    let guided: Bool
+    let staticDetail: Bool
+}
+
+// Owned by the serial burst queue. Full-size warped images stay job-local.
+final class BurstAlignmentCache {
+    let cachesPhaseIndices: Bool
+    private let byteLimit = Int(min(96 * 1024 * 1024, ProcessInfo.processInfo.physicalMemory / 128))
+    private var bytes = 0
+    private(set) var fields = [FrameAlignmentKey: TileAlignment]()
+    private(set) var phases = [FrequencyPhaseKey: MTLTexture]()
+    var remainingBytes: Int { byteLimit - bytes }
+
+    init(cachesPhaseIndices: Bool = false) {
+        self.cachesPhaseIndices = cachesPhaseIndices
+    }
+
+    func store(_ field: TileAlignment, at key: FrameAlignmentKey) {
+        guard fields[key] == nil, field.vectors.allocatedSize <= remainingBytes else { return }
+        fields[key] = field
+        bytes += field.vectors.allocatedSize
+    }
+
+    func store(_ phase: MTLTexture, at key: FrequencyPhaseKey) {
+        phases[key] = phase
+        bytes += phase.allocatedSize
+    }
+}
+
+enum PairFusionReuse {
+    case none, beforeMotionProtection, beforeOutput
+}
+
 final class BurstIntermediates {
+    let alignment: BurstAlignmentCache
+    let fusionReuse: PairFusionReuse
+    var sharesHQBase: Bool { fusionReuse == .beforeMotionProtection }
     var cleaner: BackgroundCleaner?
     var images: LoadedBurstImages?
     var hotPixels: MTLTexture?
-    var fields = [FrameAlignmentKey: TileAlignment]()
+    var pairBase: MTLTexture?
+    var hqPadding: SIMD2<Int32>?
+    var hqMotionFields = [FrameAlignmentKey: TileAlignment]()
+
+    init(alignment: BurstAlignmentCache = BurstAlignmentCache(), fusionReuse: PairFusionReuse = .none) {
+        self.alignment = alignment
+        self.fusionReuse = fusionReuse
+    }
 }
 
 func align_texture(_ referencePyramid: @autoclosure () -> [MTLTexture], _ comp_texture: MTLTexture, _ downscale_factor_array: Array<Int>, _ tile_size_array: Array<Int>, _ search_dist_array: Array<Int>, _ uniform_exposure: Bool, _ black_level_mean: Double, _ color_factors3: Array<Double>, key: FrameAlignmentKey, shared: BurstIntermediates?) -> MTLTexture {
@@ -43,7 +86,7 @@ func align_texture(_ referencePyramid: @autoclosure () -> [MTLTexture], _ comp_t
 }
 
 func alignmentField(_ referencePyramid: @autoclosure () -> [MTLTexture], _ comp_texture: MTLTexture, _ downscale_factor_array: Array<Int>, _ tile_size_array: Array<Int>, _ search_dist_array: Array<Int>, _ uniform_exposure: Bool, _ black_level_mean: Double, _ color_factors3: Array<Double>, key: FrameAlignmentKey, shared: BurstIntermediates?) -> TileAlignment {
-    if let field = shared?.fields[key] { return field }
+    if let field = shared?.alignment.fields[key] { return field }
     let ref_pyramid = referencePyramid()
         
     // initialize tile alignments
@@ -109,7 +152,7 @@ func alignmentField(_ referencePyramid: @autoclosure () -> [MTLTexture], _ comp_
 
     // warp the aligned layer
     let field = TileAlignment(vectors: current_alignment, layout: tile_info)
-    shared?.fields[key] = field
+    shared?.alignment.store(field, at: key)
     return field
 }
 

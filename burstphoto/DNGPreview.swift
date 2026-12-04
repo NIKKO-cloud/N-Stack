@@ -122,18 +122,32 @@ final class DNGRenderer {
     final class Resources {
         fileprivate let context = CIContext(options: [.cacheIntermediates: false])
         fileprivate var recent = [(key: DecoderKey, decoder: Decoder)]()
-        private let pixelBudget = min(56_000_000, Double(ProcessInfo.processInfo.physicalMemory) / 128)
+        fileprivate var lastAccess: DecoderKey?
+        private let normalPixelBudget = min(128_000_000, Double(ProcessInfo.processInfo.physicalMemory) / 128)
+        private var budgetScale = 1.0
 
-        fileprivate func remember(_ decoder: Decoder, for key: DecoderKey) {
+        fileprivate func remember(_ decoder: Decoder, for key: DecoderKey, after previous: DecoderKey?, reference: URL) {
+            let pixelBudget = normalPixelBudget * budgetScale
             guard decoder.pixels <= pixelBudget else { return }
+            // If both RAW decoders exceed the budget, keep a recently used A
+            // for the next split-view crop. Repeated B-only crops can cache B.
+            if key.source != reference, let previous, previous.owner == key.owner, previous.source == reference,
+               let anchor = recent.first(where: { $0.key == previous }),
+               anchor.decoder.pixels + decoder.pixels > pixelBudget { return }
             while recent.count >= 2 || recent.reduce(decoder.pixels, { $0 + $1.decoder.pixels }) > pixelBudget {
                 recent.removeFirst()
             }
             recent.append((key, decoder))
         }
 
+        func memoryPressure(_ event: DispatchSource.MemoryPressureEvent) {
+            budgetScale = event.contains(.critical) ? 0 : event.contains(.warning) ? 0.5 : 1
+            if budgetScale < 1 { reclaim() }
+        }
+
         func reclaim() {
             recent.removeAll()
+            lastAccess = nil
             context.clearCaches()
         }
     }
@@ -141,6 +155,7 @@ final class DNGRenderer {
     fileprivate struct DecoderKey: Equatable {
         let owner: UUID
         let file: URL
+        let source: URL
         let guide: URL?
     }
 
@@ -163,6 +178,7 @@ final class DNGRenderer {
     private let documents: PreviewDocuments
     private let resources: Resources
     private let keepsDecoders: Bool
+    private let matchReferenceAppearance: Bool
     private let owner = UUID()
     private struct Settings {
         let size: CGSize
@@ -171,10 +187,11 @@ final class DNGRenderer {
     private var settings = [URL: Settings]()
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 
-    init(documents: PreviewDocuments, resources: Resources? = nil) {
+    init(documents: PreviewDocuments, resources: Resources? = nil, matchReferenceAppearance: Bool = true) {
         self.documents = documents
         self.resources = resources ?? Resources()
         keepsDecoders = resources != nil
+        self.matchReferenceAppearance = matchReferenceAppearance
     }
 
     deinit {
@@ -201,8 +218,10 @@ final class DNGRenderer {
     private func decoder(for url: URL, snapshot: URL, reference: URL, area: PreviewArea) throws -> Decoder {
         // Shared only by the worker's serial preview queue. Keep the active
         // pair's RAW recipes across crops, without retaining decoded RGB images.
-        let guide = url == reference ? nil : settings[reference]
-        let key = DecoderKey(owner: owner, file: snapshot, guide: guide == nil ? nil : reference)
+        let guide = matchReferenceAppearance && url != reference ? settings[reference] : nil
+        let key = DecoderKey(owner: owner, file: snapshot, source: url, guide: guide == nil ? nil : reference)
+        let previous = resources.lastAccess
+        resources.lastAccess = key
         if let index = resources.recent.firstIndex(where: { $0.key == key }) {
             let hit = resources.recent.remove(at: index)
             if hit.decoder.scale == min(1, area.scale(for: hit.decoder.bounds.size)) {
@@ -243,7 +262,9 @@ final class DNGRenderer {
         let decoder = Decoder(image: decoded, bounds: bounds, defaults: defaults, scale: scale)
         // The first render of guided B probes its dimensions before setting
         // the guide. Later renders can configure the filter before its first output.
-        if keepsDecoders && (guide == nil || knownSize != nil) { resources.remember(decoder, for: key) }
+        if keepsDecoders && (guide == nil || knownSize != nil) {
+            resources.remember(decoder, for: key, after: previous, reference: reference)
+        }
         return decoder
     }
 

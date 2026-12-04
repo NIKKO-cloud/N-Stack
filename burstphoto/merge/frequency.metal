@@ -3,6 +3,62 @@
 
 using namespace metal;
 
+// Estimate the Fourier shift independently of denoising strength and weights.
+static inline int frequencyPhaseIndex(texture2d<float, access::read> reference,
+                                      texture2d<float, access::read> aligned,
+                                      int tile_size, uint2 tile) {
+    const int m0 = tile.x * tile_size;
+    const int n0 = tile.y * tile_size;
+    const float angle = -2 * PI / float(tile_size);
+    const float step = 1.0f / 6.0f;
+    float total_diff[49];
+    for (int i = 0; i < 49; i++) total_diff[i] = 0.0f;
+
+    // Seven positions per axis cover ±0.5 sample on each CFA plane.
+    for (int dn = 0; dn < tile_size; dn++) {
+        for (int dm = 0; dm < tile_size; dm++) {
+            const int m = 2 * (m0 + dm);
+            const int n = n0 + dn;
+            const float4 refRe = reference.read(uint2(m, n));
+            const float4 refIm = reference.read(uint2(m + 1, n));
+            const float4 alignedRe = aligned.read(uint2(m, n));
+            const float4 alignedIm = aligned.read(uint2(m + 1, n));
+            for (int i = 0; i < 49; i++) {
+                const float dx = -0.5f + (i % 7) * step;
+                const float dy = -0.5f + (i / 7) * step;
+                const float re = cos(angle * (dm * dx + dn * dy));
+                const float im = sin(angle * (dm * dx + dn * dy));
+                const float4 errRe = refRe - (re * alignedRe - im * alignedIm);
+                const float4 errIm = refIm - (im * alignedRe + re * alignedIm);
+                const float4 error = errRe * errRe + errIm * errIm;
+                total_diff[i] += (error[0] + error[1] + error[2] + error[3]);
+            }
+        }
+    }
+
+    float best_diff = 1e20f;
+    int best = 0;
+    for (int i = 0; i < 49; i++) {
+        if (total_diff[i] < best_diff) {
+            best_diff = total_diff[i];
+            best = i;
+        }
+    }
+    return best;
+}
+
+kernel void measure_frequency_phase(texture2d<float, access::read> reference [[texture(0)]],
+                                    texture2d<float, access::read> aligned [[texture(1)]],
+                                    texture2d<uint, access::write> indices [[texture(2)]],
+                                    texture2d<float, access::read> shifts [[texture(3)]],
+                                    constant int& tile_size [[buffer(0)]],
+                                    constant int& static_detail [[buffer(1)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+    const bool prealigned = static_detail && any(shifts.read(gid).xy != 0);
+    const uint index = prealigned ? 24 : frequencyPhaseIndex(reference, aligned, tile_size, gid);
+    indices.write(uint4(index), gid);
+}
+
 /**
  This is the most important function required for the frequency-based merging approach. It is based on ideas from several publications:
  - [Hasinoff 2016]: https://graphics.stanford.edu/papers/hdrp/hasinoff-hdrplus-sigasia16.pdf
@@ -21,7 +77,7 @@ static inline void mergeFrequencyTile(texture2d<float, access::read> ref_texture
                                    constant float& max_motion_norm,
                                    constant int& tile_size,
                                    constant int& uniform_exposure,
-                                   uint2 gid, bool prealigned) {
+                                   uint2 gid, bool prealigned, int cached_index) {
     
     // combine estimated shot noise and read noise
     float4 const noise_est = rms_texture.read(gid) + read_noise;
@@ -47,71 +103,14 @@ static inline void mergeFrequencyTile(texture2d<float, access::read> ref_texture
     float const shift_step_size = 1.0f/6.0f;
     
     // pre-initalize some variables
-    float weight, min_weight, max_weight, coefRe, coefIm, shift_x, shift_y, ratio_mag, magnitude_norm;
+    float weight, min_weight, max_weight, coefRe, coefIm, ratio_mag, magnitude_norm;
     float4 refRe, refIm, refMag, alignedRe, alignedIm, alignedRe2, alignedIm2, alignedMag2, mergedRe, mergedIm, weight4;
-    float total_diff[49];
-    
     float best_shift_x = 0.0f, best_shift_y = 0.0f;
     if (!prealigned) {
-        // fill with zeros
-        for(int i = 0; i < 49; i++) {
-            total_diff[i] = 0.0f;
-        }
-
-        // subpixel alignment based on the Fourier shift theorem: test shifts between -0.5 and +0.5 pixels specified on the pixel scale of each color channel, which corresponds to -1.0 and +1.0 pixels specified on the original pixel scale
-        for (int dn = 0; dn < tile_size; dn++) {
-            for (int dm = 0; dm < tile_size; dm++) {
-
-                int const m = 2*(m0 + dm);
-                int const n = n0 + dn;
-
-                // extract complex frequency data of reference tile and aligned comparison tile
-                refRe = ref_texture_ft.read(uint2(m+0, n));
-                refIm = ref_texture_ft.read(uint2(m+1, n));
-
-                alignedRe = aligned_texture_ft.read(uint2(m+0, n));
-                alignedIm = aligned_texture_ft.read(uint2(m+1, n));
-
-                // test 7x7 discrete steps
-                for (int i = 0; i < 49; i++) {
-
-                    // potential shift in pixels (specified on the pixel scale of each color channel)
-                    shift_x = -0.5f + int(i % 7) * shift_step_size;
-                    shift_y = -0.5f + int(i / 7) * shift_step_size;
-
-                    // calculate coefficients for Fourier shift
-                    coefRe = cos(angle*(dm*shift_x+dn*shift_y));
-                    coefIm = sin(angle*(dm*shift_x+dn*shift_y));
-
-                    // calculate complex frequency data of shifted tile
-                    alignedRe2 = refRe - (coefRe*alignedRe - coefIm*alignedIm);
-                    alignedIm2 = refIm - (coefIm*alignedRe + coefRe*alignedIm);
-
-                    weight4 = alignedRe2*alignedRe2 + alignedIm2*alignedIm2;
-
-                    // add magnitudes of differences
-                    total_diff[i] += (weight4[0]+weight4[1]+weight4[2]+weight4[3]);
-                }
-            }
-        }
-
-        // find best shift (which has the lowest total difference)
-        float best_diff = 1e20f;
-        int   best_i    = 0;
-
-        for (int i = 0; i < 49; i++) {
-
-            if(total_diff[i] < best_diff) {
-
-                best_diff = total_diff[i];
-                best_i    = i;
-            }
-        }
-
-        // extract best shifts
-        best_shift_x = -0.5f + int(best_i % 7) * shift_step_size;
-        best_shift_y = -0.5f + int(best_i / 7) * shift_step_size;
-
+        const int best = cached_index >= 0 ? cached_index :
+            frequencyPhaseIndex(ref_texture_ft, aligned_texture_ft, tile_size, gid);
+        best_shift_x = -0.5f + (best % 7) * shift_step_size;
+        best_shift_y = -0.5f + (best / 7) * shift_step_size;
     }
 
     // perform the merging of the reference tile and the aligned comparison tile
@@ -186,14 +185,17 @@ kernel void merge_frequency_domain(texture2d<float, access::read> ref_texture_ft
                                    texture2d<float, access::read> rms_texture [[texture(3)]],
                                    texture2d<float, access::read> mismatch_texture [[texture(4)]],
                                    texture2d<float, access::read> highlights_norm_texture [[texture(5)]],
+                                   texture2d<uint, access::read> phase_indices [[texture(7)]],
                                    constant float& robustness_norm [[buffer(0)]],
                                    constant float& read_noise [[buffer(1)]],
                                    constant float& max_motion_norm [[buffer(2)]],
                                    constant int& tile_size [[buffer(3)]],
                                    constant int& uniform_exposure [[buffer(4)]],
+                                   constant int& use_phase_cache [[buffer(5)]],
                                    uint2 gid [[thread_position_in_grid]]) {
+    const int cached = use_phase_cache ? int(phase_indices.read(gid).r) : -1;
     mergeFrequencyTile(ref_texture_ft, aligned_texture_ft, out_texture_ft, rms_texture, mismatch_texture,
-                       highlights_norm_texture, robustness_norm, read_noise, max_motion_norm, tile_size, uniform_exposure, gid, false);
+                       highlights_norm_texture, robustness_norm, read_noise, max_motion_norm, tile_size, uniform_exposure, gid, false, cached);
 }
 
 kernel void merge_static_frequency_domain(texture2d<float, access::read> ref_texture_ft [[texture(0)]],
@@ -203,14 +205,17 @@ kernel void merge_static_frequency_domain(texture2d<float, access::read> ref_tex
                                    texture2d<float, access::read> mismatch_texture [[texture(4)]],
                                    texture2d<float, access::read> highlights_norm_texture [[texture(5)]],
                                    texture2d<float, access::read> shifts [[texture(6)]],
+                                   texture2d<uint, access::read> phase_indices [[texture(7)]],
                                    constant float& robustness_norm [[buffer(0)]],
                                    constant float& read_noise [[buffer(1)]],
                                    constant float& max_motion_norm [[buffer(2)]],
                                    constant int& tile_size [[buffer(3)]],
                                    constant int& uniform_exposure [[buffer(4)]],
+                                   constant int& use_phase_cache [[buffer(5)]],
                                    uint2 gid [[thread_position_in_grid]]) {
+    const int cached = use_phase_cache ? int(phase_indices.read(gid).r) : -1;
     mergeFrequencyTile(ref_texture_ft, aligned_texture_ft, out_texture_ft, rms_texture, mismatch_texture,
-                       highlights_norm_texture, robustness_norm, read_noise, max_motion_norm, tile_size, uniform_exposure, gid, any(shifts.read(gid).xy != 0));
+                       highlights_norm_texture, robustness_norm, read_noise, max_motion_norm, tile_size, uniform_exposure, gid, any(shifts.read(gid).xy != 0), cached);
 }
 
 kernel void calculate_abs_diff_rgba(texture2d<float, access::read> ref_texture [[texture(0)]],

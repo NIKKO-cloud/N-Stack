@@ -1,10 +1,11 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const chineseErrors = {
-  burstChanged: '照片或曝光信息已变更，请重新分析这组 RAW。',
+  burstChanged: '照片或曝光信息已变更，请重新选择或分析这组 RAW。',
   invalidStaticDetail: '静态细调需要至少 3 张不同的 Bayer RAW，且色彩布局相同、黑白电平有效。',
   invalidClean: '清理短时遮挡需要至少 4 张不同的 Bayer RAW，且色彩布局相同、黑白电平有效。',
   invalidMotion: '运动保护需要至少 2 张不同的 Bayer RAW，且色彩布局相同、黑白电平有效。',
+  invalidAlgorithmPair: '算法对比需要使用 Bayer 色彩布局相同的 RAW。',
   tooFewFrames: '请选择同一次连拍的至少两张 RAW。',
   mixedFormats: '同一组连拍的文件格式须一致。',
   mixedDimensions: '同一组连拍的像素尺寸须一致。',

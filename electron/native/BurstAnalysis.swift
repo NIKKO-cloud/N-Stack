@@ -263,6 +263,7 @@ enum BurstAnalysis {
 
   static func run(
     _ inputs: [URL], measure: Bool, gain: Bool,
+    cache: BurstWorkCache? = nil, preliminary: (BurstAdvice) -> Void = { _ in },
     progress: (String) -> Void
   ) throws -> BurstAdvice {
     let work = try BurstFiles()
@@ -270,21 +271,22 @@ enum BurstAnalysis {
     let status = ProcessingProgress()
     progress("Reading RAW frames")
     guard inputs.count >= 2 else { throw AlignmentError.less_than_two_images }
+    cache?.select(inputs)
     let prepared = try RawInputCache.prepare(inputs, in: work.root, progress: status)
+    cache?.prepare(prepared)
+    cache?.recommendation = nil
     var report = BurstAdvice(frames: inputs.count)
     guard Set(prepared.keys).count == inputs.count else {
       report.reasons = ["duplicateInputs"]
       return report
     }
-    defer { textureCache.removeAllObjects() }
-    let images = try load_images(prepared.dngs, keys: prepared.keys, textureCache: textureCache)
+    defer { if cache == nil { textureCache.removeAllObjects() } }
+    let images = try cache?.read(prepared) ?? load_images(prepared.dngs, keys: prepared.keys, textureCache: textureCache)
     let exposure = burstExposure(images)
     let pattern = images.calibration[0].pattern
     let cfa = (0..<4).map { (pattern >> ($0 * 3)) & 7 }
     let phases = cfa.indices.filter { cfa[$0] == 1 }
-    guard images.mosaicWidth == 2, cfa.sorted() == [0, 1, 1, 2],
-      images.calibration.allSatisfy({ $0.pattern == pattern && [6, 9].contains($0.greenMask) })
-    else {
+    guard hasMatchingBayerLayout(images) else {
       report.reasons = ["unsupportedCFA"]
       return report
     }
@@ -531,15 +533,23 @@ enum BurstAnalysis {
     }
     report.regions += witnesses.map { SampleRegion(kind: "motionEdge", area: $0.area) }
     guard measure else { return report }
+    guard safeAverage || !(flats.isEmpty && details.isEmpty && motions.isEmpty && witnesses.isEmpty) else {
+      report.reasons.append("insufficientComparisonRegions")
+      return report
+    }
+    var initial = report
+    initial.recommendedStrength = nil
+    initial.settings = nil
+    preliminary(initial)
     let fullFrameProbes = witnesses.map {
       MotionTrailProbe($0, textures: images.textures, models: models, reference: ref)
     }
-    let shared = BurstIntermediates()
-    shared.images = images
-    let controlGeometry = BurstIntermediates()
-    controlGeometry.images = images
     let options = try recipe.options()
-    func probe(_ level: Int, originalHQ: Bool = false) throws -> StrengthMeasurement {
+    let shared = cache?.intermediates(options.recipe.geometry) ?? BurstIntermediates(alignment: BurstAlignmentCache(cachesPhaseIndices: true))
+    shared.images = images
+    let protectMotion = recipe.motionProtection == true
+    var measuredOutputs = [Int: MergedRAW]()
+    func probe(_ level: Int, originalHQ: Bool = false) throws -> (StrengthMeasurement, MergedRAW) {
       progress(
         originalHQ ? "Measuring original HQ at level 22" : "Measuring level " + String(level))
       return try autoreleasepool {
@@ -548,7 +558,7 @@ enum BurstAnalysis {
           merging_algorithm: originalHQ ? "Higher quality" : options.algorithm,
           tile_size: options.tile, search_distance: options.search, noise_reduction: Double(level),
           exposure_control: "Off", output_bit_depth: "Native", cacheMergedTexture: false,
-          shared: originalHQ ? controlGeometry : shared,
+          shared: shared,
           staticDetail: originalHQ ? false : options.staticDetail,
           postMergeGain: options.postMergeGain, referenceIndex: options.referenceIndex)
         try synchronizeRAW(merged.pixels)
@@ -562,20 +572,42 @@ enum BurstAnalysis {
         let contrasts = details.compactMap { p in patches[p].comparison(output(p)).contrast }
         let ghosts = motions.compactMap { p in patches[p].comparison(output(p)).trail }
           + fullFrameProbes.compactMap { $0.trail(merged.pixels, sensor: models[ref]) }
-        return StrengthMeasurement(
+        let measurement = StrengthMeasurement(
           level: level, noiseRatio: ratios.isEmpty ? nil : middle(ratios),
           textureRatio: contrasts.isEmpty ? nil : middle(contrasts),
           weakestTextureRatio: contrasts.min(), trailFraction: ghosts.max())
+        return (measurement, merged)
       }
     }
     func measured(_ level: Int, originalHQ: Bool = false) -> StrengthMeasurement? {
-      do { return try probe(level, originalHQ: originalHQ) } catch {
+      do {
+        let (sample, raw) = try probe(level, originalHQ: originalHQ)
+        if !originalHQ, var remaining = cache?.probeByteBudget, remaining > 0 {
+          let possible = safeAverage ? [sample] : ranked(report.probes + [sample], protectMotion: protectMotion)
+          var kept = [Int: MergedRAW]()
+          for option in possible {
+            if let image = option.level == level ? raw : measuredOutputs[option.level], image.pixels.allocatedSize <= remaining {
+              kept[option.level] = image
+              remaining -= image.pixels.allocatedSize
+            }
+          }
+          measuredOutputs = kept
+        }
+        return sample
+      } catch {
         report.failedProbeLevel = level
         report.probeIssue = BurstRun.failureText(error)
         report.reasons.append("incompleteStrengthMeasurements")
         report.confidence = "low"
         report.recommendedStrength = nil
         return nil
+      }
+    }
+    func keepRecommendation(_ level: Int) {
+      // Only textures survive the probe workspace. Export reopens the current
+      // revision of the source frame for DNG metadata.
+      if let raw = measuredOutputs[level] {
+        cache?.recommendation = (BurstOutputKey(recipe: options.recipe, level: level, reference: ref), raw)
       }
     }
     if safeAverage {
@@ -587,11 +619,9 @@ enum BurstAnalysis {
         report.recommendedStrength = nil
         report.settings = nil
         report.reasons.append("averageLosesMeasuredTexture")
+      } else {
+        keepRecommendation(23)
       }
-      return report
-    }
-    guard !(flats.isEmpty && details.isEmpty && motions.isEmpty && witnesses.isEmpty) else {
-      report.reasons.append("insufficientComparisonRegions")
       return report
     }
     if report.route == "motionProtectedHQ" {
@@ -602,7 +632,6 @@ enum BurstAnalysis {
       guard let sample = measured(level) else { return report }
       report.probes.append(sample)
     }
-    let protectMotion = recipe.motionProtection == true
     if let first = ranked(report.probes, protectMotion: protectMotion).first {
       for level in [first.level - 2, first.level + 2]
       where (1...22).contains(level) && !pilots.contains(level) {
@@ -618,6 +647,7 @@ enum BurstAnalysis {
         let nearby = near.filter { $0.level <= best.level + 4 }
         report.comparisonRange = [best.level, nearby.last!.level]
         report.settings = recipe
+        keepRecommendation(best.level)
       }
     } else {
       report.reasons.append("inspectTradeoff")

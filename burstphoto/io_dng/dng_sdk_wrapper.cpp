@@ -8,6 +8,8 @@
 #include "dng_negative.h"
 #include "dng_simple_image.h"
 #include "dng_xmp_sdk.h"
+#include <cstdlib>
+#include <memory>
 
 
 void initialize_xmp_sdk() {
@@ -21,7 +23,7 @@ void terminate_xmp_sdk() {
 
 
 int read_dng_from_disk(const char* in_path, void** pixel_bytes_pointer, int* width, int* height, int* mosaic_pattern_width, int* white_level, int* black_levels, int* masked_areas, int* exposure_bias, float* ISO_exposure_time, float* color_factor_r, float* color_factor_g, float* color_factor_b, float* noise, int* green_mask, int* cfa_code, char* capture_time) {
-    
+    *pixel_bytes_pointer = nullptr;
     try {
         
         // read image
@@ -37,27 +39,7 @@ int read_dng_from_disk(const char* in_path, void** pixel_bytes_pointer, int* wid
             negative->PostParse(host, stream, info);
         }
         
-        // load pixel buffer
-        // - it would be possible to do:
-        //   >>> negative->ReadStage1Image(host, stream, info);
-        //   however, ReadStage1Image will create a dng_simple_image and convert it to
-        //   a dng_image. For our use case, we require a dng_simple_image,
-        //   hence I have reimplemented dng_negative::ReadStage1Image here.
         dng_ifd& rawIFD = *info.fIFD [info.fMainIndex];
-        AutoPtr<dng_simple_image> image_pointer (new dng_simple_image(rawIFD.Bounds(), rawIFD.fSamplesPerPixel, rawIFD.PixelType(), host.Allocator()));
-        dng_simple_image& image = *image_pointer.Get();
-        rawIFD.ReadImage(host, stream, image);
-        dng_pixel_buffer pixel_buffer;
-        image.GetPixelBuffer(pixel_buffer);
-        
-        // copy data
-        *width = image.Width();
-        *height = image.Height();
-        int image_size = image.Width() * image.Height() * image.PixelSize();
-        void* pixel_bytes = malloc(image_size);
-        *pixel_bytes_pointer = pixel_bytes;
-        memcpy(pixel_bytes, pixel_buffer.DirtyPixel(0, 0), image_size);
-        
         // get size of mosaic pattern
         // - this affects how raw pixels are aligned
         // - it is assumed that the pattern is square
@@ -90,7 +72,12 @@ int read_dng_from_disk(const char* in_path, void** pixel_bytes_pointer, int* wid
                 }
             }
         }
-        const auto& capture = negative->GetExif()->fDateTimeOriginal;
+        const dng_exif* exif = negative->GetExif();
+        if (exif == nullptr) {
+            printf("ERROR: Exif is null.\n");
+            return 1;
+        }
+        const auto& capture = exif->fDateTimeOriginal;
         if (capture.IsValid()) snprintf(capture_time, 48, "%s", capture.Encode_ISO_8601().Get());
         // Get masked area
         if (rawIFD.fMaskedAreaCount > 0) {
@@ -104,6 +91,7 @@ int read_dng_from_disk(const char* in_path, void** pixel_bytes_pointer, int* wid
         }
         
         int mosaic_width = *mosaic_pattern_width;
+        if (mosaic_width < 1 || mosaic_width > 6) return dng_error_bad_format;
         // Get black level, white level and color factors for exposure correction
         const dng_linearization_info* linearization_info = negative->GetLinearizationInfo();
         if (linearization_info == NULL) {
@@ -185,26 +173,31 @@ int read_dng_from_disk(const char* in_path, void** pixel_bytes_pointer, int* wid
         }
         
         // Get exposure bias for exposure correction  and product of ISO value and exposure time for control of hot pixel correction
-        const dng_exif* exif = negative->GetExif();
-        if (exif == NULL) {
-            printf("ERROR: Exif is null.\n");
-            return 1;
-        } else {
-            const dng_srational exposure_bias_value = exif->fExposureBiasValue;
-            // scale exposure bias value that it is EV * 100
-            *exposure_bias = exposure_bias_value.d ? exposure_bias_value.n * 100 / exposure_bias_value.d : 0;
-            
-            const dng_urational exposure_time_value = exif->fExposureTime;
-            const uint32 ISO_speed_value = exif->fISOSpeedRatings[0];
-            // calculate product of ISO value and exposure time
-            *ISO_exposure_time = exposure_time_value.d ? ISO_speed_value * (exposure_time_value.n / float(exposure_time_value.d)) : 0;
-        }
+        const dng_srational exposure_bias_value = exif->fExposureBiasValue;
+        *exposure_bias = exposure_bias_value.d ? exposure_bias_value.n * 100 / exposure_bias_value.d : 0;
+        const dng_urational exposure_time_value = exif->fExposureTime;
+        const uint32 ISO_speed_value = exif->fISOSpeedRatings[0];
+        *ISO_exposure_time = exposure_time_value.d ? ISO_speed_value * (exposure_time_value.n / float(exposure_time_value.d)) : 0;
         if (*mosaic_pattern_width == 2) {
             for (int y = 0; y < 2; ++y) for (int x = 0; x < 2; ++x) {
                 int physical = 2 * ((y + rawIFD.fActiveArea.t) & 1) + ((x + rawIFD.fActiveArea.l) & 1);
                 noise[8 + physical] = float(black_levels[y + 2*x]);
             }
         }
+
+        // Decode Stage 1 only after validating the metadata. The caller takes
+        // ownership of the copy once the full read has succeeded.
+        dng_simple_image image(rawIFD.Bounds(), rawIFD.fSamplesPerPixel, rawIFD.PixelType(), host.Allocator());
+        rawIFD.ReadImage(host, stream, image);
+        dng_pixel_buffer pixels;
+        image.GetPixelBuffer(pixels);
+        const size_t image_size = size_t(image.Width()) * image.Height() * image.PixelSize();
+        std::unique_ptr<void, decltype(&std::free)> bytes(std::malloc(image_size), &std::free);
+        if (!bytes) return dng_error_memory;
+        memcpy(bytes.get(), pixels.DirtyPixel(0, 0), image_size);
+        *width = image.Width();
+        *height = image.Height();
+        *pixel_bytes_pointer = bytes.release();
         return 0;
     } catch(...) {
         return 1;

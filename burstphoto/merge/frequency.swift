@@ -6,6 +6,9 @@ import Foundation
 import MetalPerformanceShaders
 
 let merge_frequency_domain_state = create_pipeline(with_function_name: "merge_frequency_domain", and_label: "Frequency Domain Merge")
+private let measure_frequency_phase_state = create_pipeline(with_function_name: "measure_frequency_phase", and_label: "Measure Fourier Phase")
+private let emptyPhaseIndices = device.makeTexture(descriptor:
+    MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Uint, width: 1, height: 1, mipmapped: false))!
 
 let calculate_abs_diff_rgba_state           = create_pipeline(with_function_name: "calculate_abs_diff_rgba",         and_label: "Calculate Abs Diff RGBA")
 let calculate_highlights_norm_rgba_state    = create_pipeline(with_function_name: "calculate_highlights_norm_rgba",  and_label: "Calculate Highlights Norm RGBA")
@@ -144,20 +147,22 @@ func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mo
         
         // Pass three is unshifted in both axes. Track just its compact displacement fields.
         let cleanGeometry = cleaner?.geometry
-        let fields = shared ?? (i == 3 ? cleanGeometry?.store : nil)
-        if i == 3 { cleanGeometry?.padding = SIMD2(Int32(pad_left), Int32(pad_top)) }
         let passPadding = SIMD2(Int32(pad_left), Int32(pad_top))
+        if i == 3 {
+            cleanGeometry?.padding = passPadding
+            if shared?.sharesHQBase == true { shared?.hqPadding = passPadding }
+        }
         var prepared = [Int: TileAlignment]()
         var guided = cleaner?.guidedPasses[i]
         if let cleaner = cleaner, (cleaner.mode.usesGuide && guided == nil) || (staticDetail && cleaner.staticGuide == nil) {
             for f in textures.indices where f != ref_idx {
                 let key = FrameAlignmentKey(frame: f, reference: ref_idx, pass: .frequency(i))
-                if let cached = fields?.fields[key] { prepared[f] = cached; continue }
+                if let cached = shared?.alignment.fields[key] { prepared[f] = cached; continue }
                 let source = prepare_texture(textures[f], hotpixel_weight_texture, pad_left, pad_right, pad_top, pad_bottom,
                                              exposure_bias[ref_idx] - exposure_bias[f], black_level[f], mosaic_pattern_width)
                 let mean = Double(black_level[f].reduce(0,+))/Double(black_level[f].count)
                 prepared[f] = alignmentField(ref_pyramid, source, downscale_factor_array, tile_size_array, search_dist_array,
-                                             exposure_bias[f] == exposure_bias[ref_idx], mean, color_factors[f], key: key, shared: fields)
+                                             exposure_bias[f] == exposure_bias[ref_idx], mean, color_factors[f], key: key, shared: shared)
             }
             if staticDetail {
                 try cleaner.prepareStaticGuide(prepared, padding: passPadding)
@@ -181,10 +186,13 @@ func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mo
             let key = FrameAlignmentKey(frame: comp_idx, reference: ref_idx, pass: .frequency(i))
             let field = guided?[comp_idx] ?? prepared[comp_idx] ?? alignmentField(
                 ref_pyramid, comp_texture, downscale_factor_array, tile_size_array, search_dist_array,
-                exposure_bias[comp_idx] == exposure_bias[ref_idx], black_level_mean, color_factors[comp_idx], key: key, shared: fields)
+                exposure_bias[comp_idx] == exposure_bias[ref_idx], black_level_mean, color_factors[comp_idx], key: key, shared: shared)
             let aligned = warp_texture(comp_texture, field.vectors, field.layout, downscale_factor_array[0])
             var aligned_texture_rgba = convert_to_rgba(aligned, crop_merge_x, crop_merge_y)
-            if i == 3 { cleanGeometry?.store.fields[key] = field }
+            if i == 3 {
+                cleanGeometry?.fields[key] = field
+                if shared?.sharesHQBase == true { shared?.hqMotionFields[key] = field }
+            }
             // calculate exposure factor between reference texture and aligned texture
             let exposure_factor = pow(2.0, (Double(exposure_bias[comp_idx]-exposure_bias[ref_idx])/100.0))
             
@@ -218,12 +226,15 @@ func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mo
             }
             // transform aligned comparison texture into the frequency domain
             let aligned_texture_ft = forward_ft(aligned_texture_rgba, tile_info_merge)
+            let phaseKey = FrequencyPhaseKey(alignment: key, guided: guided?[comp_idx] != nil, staticDetail: detailMerge != nil)
+            let phases = frequencyPhaseIndices(ref_texture_ft, aligned_texture_ft, tiles: tile_info_merge,
+                                               shifts: detailMerge?.1, key: phaseKey, cache: shared?.alignment)
             
             // adapt max motion norm for images with bracketed exposure
             let max_motion_norm_exposure = (uniform_exposure ? max_motion_norm : min(4.0, exposure_factor)*sqrt(max_motion_norm))
             
             // merge aligned comparison texture with reference texture in the frequency domain
-            merge_frequency_domain(ref_texture_ft, aligned_texture_ft, final_texture_ft, rms_texture, mismatch_texture, highlights_norm_texture, robustness_norm, read_noise, max_motion_norm_exposure, uniform_exposure, tile_info_merge, detailMerge)
+            merge_frequency_domain(ref_texture_ft, aligned_texture_ft, final_texture_ft, rms_texture, mismatch_texture, highlights_norm_texture, robustness_norm, read_noise, max_motion_norm_exposure, uniform_exposure, tile_info_merge, detailMerge, phases)
             
             // sync GUI progress
             DispatchQueue.main.async { progress.int += Int(80000000/Double(4*(textures.count-1))) }
@@ -438,7 +449,37 @@ func forward_ft(_ in_texture: MTLTexture, _ tile_info: TileInfo) -> MTLTexture {
 }
 
 
-func merge_frequency_domain(_ ref_texture_ft: MTLTexture, _ aligned_texture_ft: MTLTexture, _ out_texture_ft: MTLTexture, _ rms_texture: MTLTexture, _ mismatch_texture: MTLTexture, _ highlights_norm_texture: MTLTexture, _ robustness_norm: Double, _ read_noise: Double, _ max_motion_norm: Double, _ uniform_exposure: Bool, _ tile_info: TileInfo, _ detail: (MTLComputePipelineState, MTLTexture)?) {
+private func frequencyPhaseIndices(_ reference: MTLTexture, _ aligned: MTLTexture, tiles: TileInfo,
+                                   shifts: MTLTexture?, key: FrequencyPhaseKey, cache: BurstAlignmentCache?) -> MTLTexture? {
+    guard let cache, cache.cachesPhaseIndices else { return nil }
+    if let phase = cache.phases[key] { return phase }
+    let width = tiles.n_tiles_x, height = tiles.n_tiles_y
+    guard width * height <= cache.remainingBytes else { return nil }
+    let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Uint, width: width, height: height, mipmapped: false)
+    descriptor.storageMode = .private
+    descriptor.usage = [.shaderRead, .shaderWrite]
+    guard let phase = device.makeTexture(descriptor: descriptor), phase.allocatedSize <= cache.remainingBytes,
+          let command = command_queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder()
+    else { return nil }
+    cache.store(phase, at: key)
+    let pipeline = measure_frequency_phase_state
+    let grid = MTLSize(width: width, height: height, depth: 1)
+    encoder.setComputePipelineState(pipeline)
+    encoder.setTexture(reference, index: 0)
+    encoder.setTexture(aligned, index: 1)
+    encoder.setTexture(phase, index: 2)
+    encoder.setTexture(shifts ?? aligned, index: 3)
+    var tileSize = Int32(tiles.tile_size_merge)
+    var staticDetail = Int32(shifts == nil ? 0 : 1)
+    encoder.setBytes(&tileSize, length: MemoryLayout<Int32>.size, index: 0)
+    encoder.setBytes(&staticDetail, length: MemoryLayout<Int32>.size, index: 1)
+    encoder.dispatchThreads(grid, threadsPerThreadgroup: get_threads_per_thread_group(pipeline, grid))
+    encoder.endEncoding()
+    command.commit()
+    return phase
+}
+
+func merge_frequency_domain(_ ref_texture_ft: MTLTexture, _ aligned_texture_ft: MTLTexture, _ out_texture_ft: MTLTexture, _ rms_texture: MTLTexture, _ mismatch_texture: MTLTexture, _ highlights_norm_texture: MTLTexture, _ robustness_norm: Double, _ read_noise: Double, _ max_motion_norm: Double, _ uniform_exposure: Bool, _ tile_info: TileInfo, _ detail: (MTLComputePipelineState, MTLTexture)?, _ phase: MTLTexture?) {
         
     let command_buffer = command_queue.makeCommandBuffer()!
     command_buffer.label = "Frequency Merge"
@@ -455,11 +496,13 @@ func merge_frequency_domain(_ ref_texture_ft: MTLTexture, _ aligned_texture_ft: 
     command_encoder.setTexture(mismatch_texture, index: 4)
     command_encoder.setTexture(highlights_norm_texture, index: 5)
     if let detail = detail { command_encoder.setTexture(detail.1, index: 6) }
+    command_encoder.setTexture(phase ?? emptyPhaseIndices, index: 7)
     command_encoder.setBytes([Float32(robustness_norm)], length: MemoryLayout<Float32>.stride, index: 0)
     command_encoder.setBytes([Float32(read_noise)], length: MemoryLayout<Float32>.stride, index: 1)
     command_encoder.setBytes([Float32(max_motion_norm)], length: MemoryLayout<Float32>.stride, index: 2)
     command_encoder.setBytes([Int32(tile_info.tile_size_merge)], length: MemoryLayout<Int32>.stride, index: 3)
     command_encoder.setBytes([Int32(uniform_exposure ? 1 : 0)], length: MemoryLayout<Int32>.stride, index: 4)
+    command_encoder.setBytes([Int32(phase == nil ? 0 : 1)], length: MemoryLayout<Int32>.stride, index: 5)
     command_encoder.dispatchThreads(threads_per_grid, threadsPerThreadgroup: threads_per_thread_group)
     command_encoder.endEncoding()
     command_buffer.commit()
