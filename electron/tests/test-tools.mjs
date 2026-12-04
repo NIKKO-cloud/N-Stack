@@ -9,7 +9,7 @@ export const root = fileURLToPath(new URL('../../', import.meta.url));
 const require = createRequire(import.meta.url);
 export const playwright = () => require(process.env.BURST_PHOTO_PLAYWRIGHT || 'playwright');
 
-export async function profile(t, fixture = false) {
+export async function profile(t, fixture = false, fixtureArgs = []) {
   const directory = await mkdtemp(path.join(tmpdir(), 'burst-photo-verify-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const photos = path.join(directory, 'photos');
@@ -18,7 +18,7 @@ export async function profile(t, fixture = false) {
   const caches = path.join(directory, 'cache');
   const workspaces = path.join(directory, 'workspaces');
   await mkdir(output);
-  if (fixture) execFileSync('python3', ['electron/tests/generate-fixtures.py', photos, '--large'], { cwd: root });
+  if (fixture) execFileSync('python3', ['electron/tests/generate-fixtures.py', photos, '--large', ...fixtureArgs], { cwd: root });
   return {
     directory, photos, output, userData, caches, workspaces,
     env: {

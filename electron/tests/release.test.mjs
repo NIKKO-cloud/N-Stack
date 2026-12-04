@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { copyFile, mkdir, readFile, readdir, realpath, rename, stat, symlink, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, renameSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 import path from 'node:path';
 import engine from '../engine.cjs';
@@ -146,6 +146,65 @@ test('the worker retains measured RAW for export and discards it after the sourc
   assert.equal((log.match(/Reused HQ fusion for the algorithm pair/g) || []).length, 3);
   assert.equal((log.match(/Loading image .+ from disk/g) || []).length, 6);
   assert.equal((log.match(/Loading image .+ from in-memory cache/g) || []).length, 6);
+});
+
+test('automatic saves preserve earlier results and RAW input errors allow a retry', { timeout: 60_000 }, async t => {
+  const env = await profile(t, true, ['--edge-cases']);
+  const native = new engine.NativeEngine(worker, env.env);
+  const settings = { ...defaults, exposure: 'Off' };
+  const run = (names, options = settings) =>
+    native.run('process', { paths: names.map(name => path.join(env.photos, name)), settings: options });
+  try {
+    const first = await run(['burst']);
+    const original = await readFile(first.savedPath);
+    await native.run('release', { session: first.session });
+    await assert.rejects(run(['burst/Frame 01.dng', 'broken.dng']), /RAW data could not be read for broken\.dng/);
+    await assert.rejects(run(['burst/Frame 01.dng', 'tall.dng']), { code: 'mixedDimensions' });
+    await assert.rejects(run(['burst/Frame 01.dng', 'different-cfa.dng']), { code: 'mixedSensorLayout' });
+    assert.deepEqual(await readdir(env.output), [path.basename(first.savedPath)]);
+
+    const second = await run(['same-names']);
+    assert.notEqual(second.savedPath, first.savedPath);
+    assert.deepEqual(await readFile(first.savedPath), original);
+    assert.notDeepEqual(await readFile(second.savedPath), original);
+    await native.run('release', { session: second.session });
+
+    const masked = await run(['masked'], { ...settings, exposure: 'LinearFullRange', bitDepth: '16Bit' });
+    assertDNG(await readFile(masked.savedPath));
+    const frame = await native.run('preview', { session: masked.session, index: 0, viewport: view });
+    assert.equal(frame.rgba.length, frame.width * frame.height * 4);
+    await native.run('release', { session: masked.session });
+  } finally {
+    await native.close();
+  }
+});
+
+test('a source revision changed during alignment cannot be saved and the burst can be retried', { timeout: 65_000 }, async t => {
+  const env = await profile(t, true);
+  const burst = path.join(env.photos, 'large');
+  const source = path.join(burst, 'Frame 02.dng');
+  const replacement = path.join(env.directory, 'updated.dng');
+  await copyFile(source, replacement);
+  await copyFile(path.join(burst, 'Frame 01.dng'), path.join(burst, 'Frame 03.dng'));
+  const native = new engine.NativeEngine(worker, env.env);
+  const settings = { ...defaults, algorithm: 'Higher quality', exposure: 'Off' };
+  try {
+    let changed = false;
+    const result = native.run('process', { paths: [burst], settings }, progress => {
+      if (!changed && progress.fraction >= 0.27 && progress.fraction < 0.95) {
+        renameSync(replacement, source);
+        changed = true;
+      }
+    });
+    await assert.rejects(result, { code: 'burstChanged' });
+    assert.equal(changed, true);
+    assert.deepEqual(await readdir(env.output), []);
+    const clean = await native.run('process', { paths: [burst], settings });
+    assertDNG(await readFile(clean.savedPath));
+    await native.run('release', { session: clean.session });
+  } finally {
+    await native.close();
+  }
 });
 
 test('abandoned comparison workspaces are reclaimed while a live worker keeps its lease', { timeout: 55_000 }, async t => {
@@ -461,6 +520,44 @@ test('fixed-level A/B comparison exports both algorithms on the same RAW referen
     }
     assert.notDeepEqual(previews[0], previews[1]);
 
+    // Repeat on the selected burst while the original candidates are still open.
+    await main.locator('[name=exposureB]').selectOption('Curve0EV');
+    await main.locator('input[value=single]').check();
+    await main.locator('input[value=algorithms]').check();
+    assert.equal(await main.locator('[name=exposureB]').inputValue(), 'Curve0EV');
+    const [next] = await Promise.all([
+      electron.waitForEvent('window', { timeout: 25_000 }),
+      main.locator('#run-current').click()
+    ]);
+    await next.locator('#name-b').waitFor();
+    assert.match(await next.locator('#name-b').getAttribute('title'), /Nonlinear, ±0 EV/);
+    assert.match(await comparison.locator('#name-b').getAttribute('title'), /Linear, \+1 EV/);
+
+    const previousFile = path.join(env.output, 'previous-B.dng');
+    await electron.evaluate(({ dialog }, filePath) => {
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath });
+    }, previousFile);
+    await comparison.locator('#active-b').click();
+    await comparison.locator('#export').click();
+    await comparison.waitForFunction(() => document.querySelector('#export-status').title === 'previous-B.dng');
+    const previousName = exported.find(name => name.endsWith('_B.dng'));
+    assert.deepEqual(await readFile(previousFile), await readFile(path.join(destination, previousName)));
+    await (await electron.browserWindow(comparison)).evaluate(win => win.close());
+
+    await electron.evaluate(({ dialog }) => {
+      dialog.showOpenDialog = async () => ({ canceled: true, filePaths: [] });
+    });
+    await next.locator('#export-all').click();
+    await next.waitForFunction(() => !document.querySelector('#export-all').disabled);
+    assert.equal(await next.locator('#export-status').textContent(), '');
+    await electron.evaluate(({ dialog }, directory) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] });
+    }, env.output);
+    await next.locator('#export-all').click();
+    await next.waitForFunction(() => document.querySelector('#export-status').title === 'N Stack DNGs 2');
+    assert.equal((await readdir(path.join(env.output, 'N Stack DNGs 2'))).length, 2);
+    assert.deepEqual(await readFile(previousFile), await readFile(path.join(destination, previousName)));
+
     const settings = { ...defaults, mode: 'algorithms', referenceIndex: 0,
       algorithmPair: [{ algorithm: 'Fast', staticDetail: false }, { algorithm: 'Clean background', staticDetail: false }] };
     await assert.rejects(native.run('process', { paths: [burst], settings: { ...settings, strength: 23 } }), /1 to 22/);
@@ -511,4 +608,37 @@ test('same-method A/B keeps both files, reuses compatible fusion and shows each 
     await native.close();
   }
   assert.equal((log.match(/Reused merged RAW before applying output settings/g) || []).length, 1);
+});
+
+test('A/B agrees with independent runs after swapping settings, references and RAW sets', { timeout: 65_000 }, async t => {
+  const env = await profile(t, true, ['--edge-cases']);
+  const native = new engine.NativeEngine(worker, env.env);
+  const a = { algorithm: 'Higher quality', staticDetail: true, exposure: 'Off', tile: 'Small', postMergeGain: false };
+  const b = { algorithm: 'Motion-safe HQ', staticDetail: false, exposure: 'Linear1EV', bitDepth: '16Bit',
+    tile: 'Large', search: 'Large', postMergeGain: true };
+  const preview = (session, index) =>
+    native.run('preview', { session, index, reference: 0, viewport: view });
+  try {
+    for (const [folder, referenceIndex, algorithmPair] of [
+      ['burst', 1, [a, b]], ['burst', 1, [b, a]], ['burst', 2, [a, b]], ['same-names', 1, [a, b]]
+    ]) {
+      const paths = [path.join(env.photos, folder)];
+      const settings = { ...defaults, referenceIndex };
+      const pair = await native.run('process', { paths, settings: { ...settings, mode: 'algorithms', algorithmPair } });
+      assert.equal(pair.issue, null);
+      for (const [index, variant] of algorithmPair.entries()) {
+        const motionProtection = variant.algorithm === 'Motion-safe HQ';
+        const single = await native.run('process', { paths, settings: {
+          ...settings, ...variant, algorithm: 'Higher quality', motionProtection
+        } });
+        const comparison = await preview(pair.session, index);
+        const independent = await preview(single.session, 0);
+        assert.deepEqual(comparison.rgba, independent.rgba);
+        await native.run('release', { session: single.session });
+      }
+      await native.run('release', { session: pair.session });
+    }
+  } finally {
+    await native.close();
+  }
 });

@@ -28,12 +28,12 @@ class ImageCacheWrapper : NSObject {
 
 // possible error types
 enum ImageIOError: Error {
-    case load_error
+    case load_error(String)
     case metal_error
     case save_error
 }
 
-func image_url_to_texture(_ url: URL, _ device: MTLDevice) throws -> (MTLTexture, Int, Int, [Int], Int, Double, [Double], BurstCalibration) {
+private func image_url_to_texture(_ url: URL, _ device: MTLDevice) throws -> ImageCacheWrapper {
     
     // read image
     var error_code: Int32
@@ -44,14 +44,11 @@ func image_url_to_texture(_ url: URL, _ device: MTLDevice) throws -> (MTLTexture
     var white_level: Int32 = -1
     // Hardcoding mosaic width of 6, I don't think anything has a mosaic width above 6 (X-Trans sensor)
     var black_level_from_dng: [Int32]       = [Int32](repeating: -1, count: 6*6)
-    let black_level_from_masked_area: [Int]
-    var black_level: [Int]
     var exposure_bias: Int32 = -1
     var ISO_exposure_time: Float32 = 0.0;
     var color_factor_r: Float32 = -1.0
     var color_factor_g: Float32 = -1.0
     var color_factor_b: Float32 = -1.0
-    var color_factors: [Double] = [0.0, 0.0, 0.0, 0.0]
     // There are at most 4 masked areas. Each one has, in order, the: top, left, bottom, and right edge of the masked area.
     var masked_areas: [Int32] = [
         -1, -1, -1, -1,
@@ -65,9 +62,24 @@ func image_url_to_texture(_ url: URL, _ device: MTLDevice) throws -> (MTLTexture
     var capture = [CChar](repeating: 0, count: 48)
     error_code = read_dng_from_disk(url.path, &pixel_bytes, &width, &height, &_mosaic_pattern_width, &white_level, &black_level_from_dng, &masked_areas, &exposure_bias, &ISO_exposure_time, &color_factor_r, &color_factor_g, &color_factor_b, &noise, &green, &pattern, &capture)
     defer { free(pixel_bytes) }
-    guard error_code == 0, let pixels = pixel_bytes else { throw ImageIOError.load_error }
+    guard error_code == 0, let pixels = pixel_bytes else { throw ImageIOError.load_error(url.lastPathComponent) }
     
     let mosaic_pattern_width = Int(_mosaic_pattern_width)
+    var black_level = black_level_from_dng.prefix(mosaic_pattern_width * mosaic_pattern_width).map(Int.init)
+    var phaseBlack = SIMD4(noise[8], noise[9], noise[10], noise[11])
+    if masked_areas[0] >= 0, black_level.contains(where: { $0 <= 0 }) {
+        let measured = maskedBlackLevels(pixels.assumingMemoryBound(to: UInt16.self), width: Int(width),
+                                         height: Int(height), bounds: masked_areas, mosaic: mosaic_pattern_width)
+        for phase in black_level.indices where black_level[phase] <= 0 {
+            black_level[phase] = measured[phase] ?? 0
+        }
+        if mosaic_pattern_width == 2 {
+            for phase in 0..<4 where phaseBlack[phase] <= 0 {
+                phaseBlack[phase] = Float(measured[phase] ?? 0)
+            }
+        }
+    }
+    black_level = black_level.map { max($0, 0) }
     
     // convert image bitmap to MTLTexture
     let bytes_per_pixel = 2
@@ -78,32 +90,34 @@ func image_url_to_texture(_ url: URL, _ device: MTLDevice) throws -> (MTLTexture
     texture.label = url.lastPathComponent
     
     texture.replace(region: MTLRegionMake2D(0, 0, Int(width), Int(height)), mipmapLevel: 0, withBytes: pixels, bytesPerRow: bytes_per_row)
-    free(pixels)
-    pixel_bytes = nil
-
-    // If any masked areas exist, calculate the black levels from it
-    black_level_from_masked_area = calculate_black_levels(for: texture, from_masked_areas: &masked_areas, mosaic_pattern_width: mosaic_pattern_width)
-    
-    // Load black levels either from the values the DNG reported or from the masked area
-    black_level = [Int](repeating: 0, count: mosaic_pattern_width*mosaic_pattern_width)
-    for i in 0..<black_level.count {
-        // 0 is hardcoded as a suspicious black level value.
-        if black_level_from_dng[i] > 0 {
-            black_level[i] = Int(black_level_from_dng[i])
-        } else {
-            black_level[i] = black_level_from_masked_area[i]
-        }
-    }
-    
-    color_factors[0] = Double(color_factor_r)
-    color_factors[1] = Double(color_factor_g)
-    color_factors[2] = Double(color_factor_b)
-    
     let calibration = BurstCalibration(shot: SIMD4(noise[0], noise[1], noise[2], noise[3]),
                                       read: SIMD4(noise[4], noise[5], noise[6], noise[7]),
-                                      phaseBlack: SIMD4(noise[8], noise[9], noise[10], noise[11]),
+                                      phaseBlack: phaseBlack,
                                       greenMask: Int(green), pattern: Int(pattern), capture: String(cString: capture))
-    return (texture, mosaic_pattern_width, Int(white_level), black_level, Int(exposure_bias), Double(ISO_exposure_time), color_factors, calibration)
+    return ImageCacheWrapper(texture: texture, mosaic_pattern_width: mosaic_pattern_width, white_level: Int(white_level),
+                             black_levels: black_level, exposure_bias: Int(exposure_bias), ISO_exposure_time: Double(ISO_exposure_time),
+                             color_factors: [Double(color_factor_r), Double(color_factor_g), Double(color_factor_b)], calibration: calibration)
+}
+
+private func maskedBlackLevels(_ pixels: UnsafePointer<UInt16>, width: Int, height: Int, bounds: [Int32], mosaic: Int) -> [Int?] {
+    var sums = [Int](repeating: 0, count: mosaic * mosaic)
+    var counts = sums
+    for offset in stride(from: 0, to: bounds.count, by: 4) {
+        let top = Int(bounds[offset]), left = Int(bounds[offset + 1])
+        let bottom = Int(bounds[offset + 2]), right = Int(bounds[offset + 3])
+        if top == -1 { break }
+        guard top >= 0, left >= 0, top < bottom, left < right, bottom <= height, right <= width else { continue }
+        for y in top..<bottom {
+            let row = y * width
+            let phaseRow = (y % mosaic) * mosaic
+            for x in left..<right {
+                let phase = phaseRow + x % mosaic
+                sums[phase] += Int(pixels[row + x])
+                counts[phase] += 1
+            }
+        }
+    }
+    return zip(sums, counts).map { sum, count in count == 0 ? nil : (sum + count / 2) / count }
 }
 
 
@@ -120,111 +134,44 @@ func hasMatchingBayerLayout(_ images: LoadedBurstImages) -> Bool {
 }
 
 func load_images(_ urls: [URL], keys: [String], textureCache: NSCache<NSString, ImageCacheWrapper>?) throws -> LoadedBurstImages {
-    
-    var calibration = Array(repeating: BurstCalibration(), count: urls.count)
-    var textures_dict: [Int: MTLTexture] = [:]
-    let compute_queue = OperationQueue()
-    compute_queue.qualityOfService = .userInitiated
+    guard urls.count >= 2, urls.count == keys.count else { throw AlignmentError.less_than_two_images }
+    var loaded = [Result<ImageCacheWrapper, Error>?](repeating: nil, count: urls.count)
+    let computeQueue = OperationQueue()
+    computeQueue.qualityOfService = .userInitiated
     let memoryWorkers = Int(ProcessInfo.processInfo.physicalMemory / (4 * 1024 * 1024 * 1024))
-    compute_queue.maxConcurrentOperationCount = max(1, min(4, memoryWorkers, ProcessInfo.processInfo.activeProcessorCount / 2))
-    let access_queue = DispatchQueue(label: "") // this is a serial queue to read/save data thread-safely
-    var mosaic_pattern_width: Int?
-    var white_level = Array(repeating: 0, count: urls.count)
-    // Setting to
-    var black_levels = Array(repeating: Array(repeating: 0, count: 6*6), count: urls.count)
-    var exposure_bias = Array(repeating: 0, count: urls.count)
-    var ISO_exposure_time = Array(repeating: 0.0, count: urls.count)
-    var color_factors = Array(repeating: Array(repeating: 0.0, count: 3), count: urls.count)
+    computeQueue.maxConcurrentOperationCount = max(1, min(4, memoryWorkers, ProcessInfo.processInfo.activeProcessorCount / 2))
+    let access = DispatchQueue(label: "photo.burst.raw-load")
 
-    for i in 0..<urls.count {
-        if let cachedValue = textureCache?.object(forKey: keys[i] as NSString) {
-            print("Loading image " + urls[i].lastPathComponent + " from in-memory cache.")
-            access_queue.sync {
-                calibration[i] = cachedValue.calibration
-                textures_dict[i] = cachedValue.texture
-                mosaic_pattern_width = cachedValue.mosaic_pattern_width
-                white_level[i] = cachedValue.white_level
-                for j in 0..<cachedValue.black_levels.count {
-                    black_levels[i][j] = cachedValue.black_levels[j]
-                }
-                exposure_bias[i] = cachedValue.exposure_bias
-                ISO_exposure_time[i] = cachedValue.ISO_exposure_time
-                for j in 0..<3 {
-                    color_factors[i][j] = cachedValue.color_factors[j]
-                }
+    for (index, url) in urls.enumerated() {
+        let key = keys[index] as NSString
+        if let cached = textureCache?.object(forKey: key) {
+            print("Loading image " + url.lastPathComponent + " from in-memory cache.")
+            access.sync { loaded[index] = .success(cached) }
+            continue
+        }
+        print("Loading image " + url.lastPathComponent + " from disk.")
+        computeQueue.addOperation {
+            let result = Result { try autoreleasepool { try image_url_to_texture(url, device) } }
+            if case .success(let frame) = result {
+                textureCache?.setObject(frame, forKey: key, cost: frame.texture.allocatedSize)
             }
-        } else {
-            print("Loading image " + urls[i].lastPathComponent + " from disk.")
-            compute_queue.addOperation {
-                
-                // asynchronously load texture
-                if let (texture, _mosaic_pattern_width, _white_level, _black_levels, _exposure_bias, _ISO_exposure_time, _color_factors, metadata) = try? image_url_to_texture(urls[i], device) {
-                    
-                    // thread-safely save the texture
-                    access_queue.sync {
-                        textureCache?.setObject(ImageCacheWrapper(texture: texture,
-                                                                 mosaic_pattern_width: _mosaic_pattern_width,
-                                                                 white_level: _white_level,
-                                                                 black_levels: _black_levels,
-                                                                 exposure_bias: _exposure_bias,
-                                                                 ISO_exposure_time: _ISO_exposure_time,
-                                                                 color_factors: _color_factors, calibration: metadata),
-                                               forKey: keys[i] as NSString,
-                                               cost: texture.allocatedSize)
-                        calibration[i] = metadata
-                        textures_dict[i] = texture
-                        mosaic_pattern_width = _mosaic_pattern_width
-                        white_level[i] = _white_level
-                        for j in 0..<_black_levels.count {
-                            black_levels[i][j] = _black_levels[j]
-                        }
-                        exposure_bias[i] = _exposure_bias
-                        ISO_exposure_time[i] = _ISO_exposure_time
-                        for j in 0..<3 {
-                            color_factors[i][j] = _color_factors[j]
-                        }
-                    }
-                }
-            }
+            access.sync { loaded[index] = result }
         }
     }
-    
-    // wait until all the images are loaded
-    compute_queue.waitUntilAllOperationsAreFinished()
-    
-    // convert dict to list
-    var textures_list: [MTLTexture] = []
-    for i in 0..<urls.count {
-        
-        // ensure thread-safety
-        try access_queue.sync {
-            
-            // check whether the images have been loaded successfully
-            if let texture = textures_dict[i] {
-                textures_list.append(texture)
-            } else {
-                throw ImageIOError.load_error
-            }
-        }
+    computeQueue.waitUntilAllOperationsAreFinished()
+    let frames = try loaded.enumerated().map { index, result -> ImageCacheWrapper in
+        guard let result else { throw ImageIOError.load_error(urls[index].lastPathComponent) }
+        return try result.get()
     }
-    
-    // Ensure mosaic pattern width is uniform between images.
-    if mosaic_pattern_width != nil {
-        let mosaic_squared = mosaic_pattern_width! * mosaic_pattern_width!
-        for i in 0..<black_levels.count {
-            for _ in mosaic_squared..<black_levels[i].count {
-                _ = black_levels[i].popLast()
-            }
-        }
-    }
-    
-    for i in 1..<textures_list.count {
-        if (textures_list[0].width != textures_list[i].width) || (textures_list[0].height != textures_list[i].height) {
-            throw AlignmentError.inconsistent_resolutions
-        }
-    }
-    
-    return (textures_list, mosaic_pattern_width!, white_level, black_levels, exposure_bias, ISO_exposure_time, color_factors, calibration)
+    let first = frames[0]
+    guard frames.dropFirst().allSatisfy({ $0.texture.width == first.texture.width && $0.texture.height == first.texture.height })
+    else { throw AlignmentError.inconsistent_resolutions }
+    guard frames.dropFirst().allSatisfy({
+        $0.mosaic_pattern_width == first.mosaic_pattern_width && $0.calibration.pattern == first.calibration.pattern
+    }) else { throw AlignmentError.inconsistent_mosaic }
+
+    return (frames.map(\.texture), first.mosaic_pattern_width, frames.map(\.white_level), frames.map(\.black_levels),
+            frames.map(\.exposure_bias), frames.map(\.ISO_exposure_time), frames.map(\.color_factors), frames.map(\.calibration))
 }
 
 
@@ -258,13 +205,13 @@ func texture_to_dng(_ texture: MTLTexture, _ in_url: URL, _ out_url: URL, _ whit
     let height = texture.height
     let bytes_per_pixel = 2
     let bytes_per_row = bytes_per_pixel * width
-    var bytes_pointer: UnsafeMutableRawPointer? = UnsafeMutableRawPointer.allocate(byteCount: width * height * bytes_per_pixel, alignment: MemoryLayout<UInt16>.alignment)
-    defer { bytes_pointer?.deallocate() }
+    let bytes_pointer = UnsafeMutableRawPointer.allocate(byteCount: width * height * bytes_per_pixel, alignment: MemoryLayout<UInt16>.alignment)
+    defer { bytes_pointer.deallocate() }
     let mtl_region = MTLRegionMake2D(0, 0, width, height)
-    texture.getBytes(bytes_pointer!, bytesPerRow: bytes_per_row, from: mtl_region, mipmapLevel: 0)
+    texture.getBytes(bytes_pointer, bytesPerRow: bytes_per_row, from: mtl_region, mipmapLevel: 0)
 
     // save image
-    let error_code = write_dng_to_disk(in_url.path, out_url.path, &bytes_pointer, white_level)
+    let error_code = write_dng_to_disk(in_url.path, out_url.path, bytes_pointer, Int32(width), Int32(height), white_level)
     if (error_code != 0) {throw ImageIOError.save_error}
     
 }

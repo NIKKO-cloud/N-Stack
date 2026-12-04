@@ -31,9 +31,8 @@ struct MyProgram {
             mode = selected
         }
         let level = args.count >= 4 ? Int(args[3]) : 13
-        let exposure = args.count == 5 ? args[4] : "Off"
         guard let level = level, (1...23).contains(level),
-            ["Off", "LinearFullRange", "Linear1EV", "Curve0EV", "Curve1EV"].contains(exposure)
+              let exposure = ExposureControl(rawValue: args.count == 5 ? args[4] : "Off")
         else { throw CLIError(message: usage) }
         if staticDetail && (!["hq", "motion-hq", "anchor-hq"].contains(args[0]) || level == 23) {
             throw CLIError(message: "--static-detail supports hq, motion-hq and anchor-hq at strengths 1 to 22.")
@@ -63,11 +62,13 @@ struct MyProgram {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         let progress = ProcessingProgress()
         let prepared = try RawInputCache.prepare(files, in: temporary.root, progress: progress)
-        let result = try perform_denoising(
-            inputs: prepared, progress: progress, merging_algorithm: args[0] == "fast" ? "Fast" : "Higher quality",
-            noise_reduction: Double(level), exposure_control: exposure, out_dir: output.path,
-            workspace: temporary.root, cacheMergedTexture: false, recovery: mode, staticDetail: staticDetail)
-        print(result.path)
+        let cache = BurstWorkCache(cachesPhaseIndices: false)
+        let fusion = BurstFusion(try cache.read(prepared), cache: cache)
+        let recipe = MergeRecipe(algorithm: args[0] == "fast" ? .fast : .hq, staticDetail: staticDetail, exposure: exposure)
+        let raw = try fusion.render(recipe, level: level, recovery: mode, progress: progress)
+        let exporter = try BurstExporter(workspace: temporary.root, output: output, count: 1, preserveExisting: false)
+        let result = try exporter.write(raw, level: level, validateSource: prepared.validate)
+        print(result.url.path)
     }
     private struct CLIError: Error, CustomStringConvertible {
         let message: String

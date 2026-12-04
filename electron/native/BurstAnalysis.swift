@@ -271,18 +271,19 @@ enum BurstAnalysis {
     let status = ProcessingProgress()
     progress("Reading RAW frames")
     guard inputs.count >= 2 else { throw AlignmentError.less_than_two_images }
-    cache?.select(inputs)
+    let processingCache = cache ?? BurstWorkCache()
+    processingCache.select(inputs)
     let prepared = try RawInputCache.prepare(inputs, in: work.root, progress: status)
-    cache?.prepare(prepared)
-    cache?.recommendation = nil
+    processingCache.prepare(prepared)
+    processingCache.recommendation = nil
     var report = BurstAdvice(frames: inputs.count)
     guard Set(prepared.keys).count == inputs.count else {
       report.reasons = ["duplicateInputs"]
       return report
     }
-    defer { if cache == nil { textureCache.removeAllObjects() } }
-    let images = try cache?.read(prepared) ?? load_images(prepared.dngs, keys: prepared.keys, textureCache: textureCache)
-    let exposure = burstExposure(images)
+    let raw = try processingCache.read(prepared)
+    let images = raw.images
+    let exposure = raw.exposure
     let pattern = images.calibration[0].pattern
     let cfa = (0..<4).map { (pattern >> ($0 * 3)) & 7 }
     let phases = cfa.indices.filter { cfa[$0] == 1 }
@@ -545,22 +546,19 @@ enum BurstAnalysis {
       MotionTrailProbe($0, textures: images.textures, models: models, reference: ref)
     }
     let options = try recipe.options()
-    let shared = cache?.intermediates(options.recipe.geometry) ?? BurstIntermediates(alignment: BurstAlignmentCache(cachesPhaseIndices: true))
-    shared.images = images
+    let fusion = BurstFusion(raw, cache: processingCache)
     let protectMotion = recipe.motionProtection == true
     var measuredOutputs = [Int: MergedRAW]()
     func probe(_ level: Int, originalHQ: Bool = false) throws -> (StrengthMeasurement, MergedRAW) {
       progress(
         originalHQ ? "Measuring original HQ at level 22" : "Measuring level " + String(level))
       return try autoreleasepool {
-        let merged = try renderBurstRAW(
-          inputs: prepared, progress: status,
-          merging_algorithm: originalHQ ? "Higher quality" : options.algorithm,
-          tile_size: options.tile, search_distance: options.search, noise_reduction: Double(level),
-          exposure_control: "Off", output_bit_depth: "Native", cacheMergedTexture: false,
-          shared: shared,
-          staticDetail: originalHQ ? false : options.staticDetail,
-          postMergeGain: options.postMergeGain, referenceIndex: options.referenceIndex)
+        var probeRecipe = options.recipe
+        if originalHQ {
+          probeRecipe.algorithm = .hq
+          probeRecipe.staticDetail = false
+        }
+        let merged = try fusion.render(probeRecipe, level: level, reference: options.referenceIndex, progress: status)
         try synchronizeRAW(merged.pixels)
         func output(_ p: Int) -> PatchFrame {
           PatchFrame(merged.pixels, patches[p].site, models[ref], phases)

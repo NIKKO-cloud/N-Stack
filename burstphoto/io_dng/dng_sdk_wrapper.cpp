@@ -40,6 +40,7 @@ int read_dng_from_disk(const char* in_path, void** pixel_bytes_pointer, int* wid
         }
         
         dng_ifd& rawIFD = *info.fIFD [info.fMainIndex];
+        if (rawIFD.fSamplesPerPixel != 1 || rawIFD.PixelType() != ttShort) return dng_error_bad_format;
         // get size of mosaic pattern
         // - this affects how raw pixels are aligned
         // - it is assumed that the pattern is square
@@ -49,7 +50,8 @@ int read_dng_from_disk(const char* in_path, void** pixel_bytes_pointer, int* wid
             printf("ERROR: MosaicInfo is null.\n");
             return 1;
         } else {
-            dng_point mosaic_pattern_size = negative->fMosaicInfo->fCFAPatternSize;
+            dng_point mosaic_pattern_size = mosaic_info->fCFAPatternSize;
+            if (mosaic_pattern_size.h != mosaic_pattern_size.v) return dng_error_bad_format;
             *mosaic_pattern_width = mosaic_pattern_size.h;
         }
                
@@ -80,14 +82,13 @@ int read_dng_from_disk(const char* in_path, void** pixel_bytes_pointer, int* wid
         const auto& capture = exif->fDateTimeOriginal;
         if (capture.IsValid()) snprintf(capture_time, 48, "%s", capture.Encode_ISO_8601().Get());
         // Get masked area
-        if (rawIFD.fMaskedAreaCount > 0) {
-            for (int i = 0; i < rawIFD.fMaskedAreaCount; i++) {
-                // Add masked areas to the array
-                *(masked_areas + i + 0) = rawIFD.fMaskedArea[i].t;
-                *(masked_areas + i + 1) = rawIFD.fMaskedArea[i].l;
-                *(masked_areas + i + 2) = rawIFD.fMaskedArea[i].b;
-                *(masked_areas + i + 3) = rawIFD.fMaskedArea[i].r;
-            }
+        for (uint32 i = 0; i < rawIFD.fMaskedAreaCount; ++i) {
+            const dng_rect& area = rawIFD.fMaskedArea[i];
+            int* bounds = masked_areas + 4 * i;
+            bounds[0] = area.t;
+            bounds[1] = area.l;
+            bounds[2] = area.b;
+            bounds[3] = area.r;
         }
         
         int mosaic_width = *mosaic_pattern_width;
@@ -204,7 +205,7 @@ int read_dng_from_disk(const char* in_path, void** pixel_bytes_pointer, int* wid
     }
 }
 
-int write_dng_to_disk(const char *in_path, const char *out_path, void** pixel_bytes_pointer, const int white_level) {
+int write_dng_to_disk(const char *in_path, const char *out_path, const void *pixel_bytes, int width, int height, int white_level) {
     
     try {
         
@@ -225,6 +226,11 @@ int write_dng_to_disk(const char *in_path, const char *out_path, void** pixel_by
    
         // load pixel buffer
         dng_ifd& rawIFD = *info.fIFD [info.fMainIndex];
+        const dng_rect bounds = rawIFD.Bounds();
+        if (!pixel_bytes || bounds.W() != width || bounds.H() != height ||
+            rawIFD.fSamplesPerPixel != 1 || rawIFD.PixelType() != ttShort) {
+            return dng_error_bad_format;
+        }
         AutoPtr<dng_simple_image> image_pointer (new dng_simple_image(rawIFD.Bounds(), rawIFD.fSamplesPerPixel, rawIFD.PixelType(), host.Allocator()));
         dng_simple_image& image = *image_pointer.Get();
         // rawIFD.ReadImage(host, stream, image);
@@ -234,8 +240,7 @@ int write_dng_to_disk(const char *in_path, const char *out_path, void** pixel_by
         negative->ReadOpcodeLists(host, stream, info);
         
         // overwrite pixel buffer
-        void* pixel_bytes = *pixel_bytes_pointer;
-        int image_size = image.Width() * image.Height() * image.PixelSize();
+        const size_t image_size = size_t(width) * height * sizeof(uint16);
         memcpy(image.fBuffer.DirtyPixel(0, 0), pixel_bytes, image_size);
                 
         // store modified pixel buffer to the negative

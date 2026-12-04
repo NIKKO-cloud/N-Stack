@@ -18,7 +18,7 @@ async function verify(worker, root) {
     assert.equal(reversed.referenceIndex, advice.referenceIndex);
     const duplicate = await engine.run('analyze', {paths: [paths[0], paths[0]]});
     assert.ok(duplicate.reasons.includes('duplicateInputs'));
-    await assert.rejects(engine.run('process', {paths: paths.slice(1), settings: advice.settings}), /reference/i);
+    await assert.rejects(engine.run('process', {paths: paths.slice(1), settings: advice.settings}), {code: 'burstChanged'});
     const settings = {mode:'single',strength:13,from:1,to:22,step:1,algorithm:'Higher quality',
       tile:'Medium',search:'Medium',exposure:'Off',bitDepth:'Native'};
     for (const extra of [{strength:23,motionProtection:true}, {algorithm:'Fast',staticDetail:true}, {referenceIndex:120}])

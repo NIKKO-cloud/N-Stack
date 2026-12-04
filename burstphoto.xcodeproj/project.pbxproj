@@ -138,6 +138,14 @@
 		E15DBBDC26B5CAD200186172 /* denoise.swift in Sources */ = {isa = PBXBuildFile; fileRef = E15DBBDB26B5CAD200186172 /* denoise.swift */; };
 		E18CD6282703612000F4E1FB /* Credits.rtf in Resources */ = {isa = PBXBuildFile; fileRef = E18CD6272703612000F4E1FB /* Credits.rtf */; };
 		E1ACED6A26A490A1009B14EB /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1ACED6926A490A1009B14EB /* App.swift */; };
+		AAA2D3650000000000000207 /* BurstRecipe.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAA2D3650000000000000105 /* BurstRecipe.swift */; };
+		AAA2D365000000000000020B /* BurstRecipe.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAA2D3650000000000000105 /* BurstRecipe.swift */; };
+		AAA2D3650000000000000208 /* BurstCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAA2D3650000000000000106 /* BurstCache.swift */; };
+		AAA2D365000000000000020C /* BurstCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAA2D3650000000000000106 /* BurstCache.swift */; };
+		AAA2D3650000000000000209 /* BurstFusion.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAA2D3650000000000000107 /* BurstFusion.swift */; };
+		AAA2D365000000000000020D /* BurstFusion.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAA2D3650000000000000107 /* BurstFusion.swift */; };
+		AAA2D365000000000000020A /* BurstExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAA2D3650000000000000108 /* BurstExport.swift */; };
+		AAA2D365000000000000020E /* BurstExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAA2D3650000000000000108 /* BurstExport.swift */; };
 		AAA2D3650000000000000200 /* BurstRun.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAA2D3650000000000000100 /* BurstRun.swift */; };
 		AAA2D3650000000000000201 /* DNGPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAA2D3650000000000000101 /* DNGPreview.swift */; };
 		AAA2D3650000000000000202 /* ComparisonWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAA2D3650000000000000102 /* ComparisonWindow.swift */; };
@@ -685,6 +693,10 @@
 		E18CD6272703612000F4E1FB /* Credits.rtf */ = {isa = PBXFileReference; lastKnownFileType = text.rtf; path = Credits.rtf; sourceTree = "<group>"; };
 		E1ACED6626A490A1009B14EB /* N Stack.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "N Stack.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		E1ACED6926A490A1009B14EB /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
+		AAA2D3650000000000000105 /* BurstRecipe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BurstRecipe.swift; sourceTree = "<group>"; };
+		AAA2D3650000000000000106 /* BurstCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BurstCache.swift; sourceTree = "<group>"; };
+		AAA2D3650000000000000107 /* BurstFusion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BurstFusion.swift; sourceTree = "<group>"; };
+		AAA2D3650000000000000108 /* BurstExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BurstExport.swift; sourceTree = "<group>"; };
 		AAA2D3650000000000000100 /* BurstRun.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BurstRun.swift; sourceTree = "<group>"; };
 		AAA2D3650000000000000101 /* DNGPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DNGPreview.swift; sourceTree = "<group>"; };
 		AAA2D3650000000000000102 /* ComparisonWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComparisonWindow.swift; sourceTree = "<group>"; };
@@ -1333,6 +1345,10 @@
 				FA2E95292A7C800600A1324F /* misc */,
 				FA6660342A54F11200BF72DA /* texture */,
 				AAA2D3650000000000000100 /* BurstRun.swift */,
+				AAA2D3650000000000000105 /* BurstRecipe.swift */,
+				AAA2D3650000000000000106 /* BurstCache.swift */,
+				AAA2D3650000000000000107 /* BurstFusion.swift */,
+				AAA2D3650000000000000108 /* BurstExport.swift */,
 				AAA2D3650000000000000101 /* DNGPreview.swift */,
 				AAA2D3650000000000000102 /* ComparisonWindow.swift */,
 				E1ACED6B26A490A1009B14EB /* ContentView.swift */,
@@ -1540,6 +1556,10 @@
 				E133ADDC28FEF8780058B799 /* jmemnobs.c in Sources */,
 				E133ADD028FEF8780058B799 /* jdapistd.c in Sources */,
 				AAA2D3650000000000000200 /* BurstRun.swift in Sources */,
+				AAA2D3650000000000000207 /* BurstRecipe.swift in Sources */,
+				AAA2D3650000000000000208 /* BurstCache.swift in Sources */,
+				AAA2D3650000000000000209 /* BurstFusion.swift in Sources */,
+				AAA2D365000000000000020A /* BurstExport.swift in Sources */,
 				AAA2D3650000000000000201 /* DNGPreview.swift in Sources */,
 				AAA2D3650000000000000202 /* ComparisonWindow.swift in Sources */,
 				E1ACED6C26A490A1009B14EB /* ContentView.swift in Sources */,
@@ -1707,6 +1727,10 @@
 				E1F0A2142909D80D00AB127E /* dng_host.cpp in Sources */,
 				E1F0A2152909D80D00AB127E /* dng_bottlenecks.cpp in Sources */,
 				E1F0A2162909D80D00AB127E /* denoise.swift in Sources */,
+				AAA2D365000000000000020B /* BurstRecipe.swift in Sources */,
+				AAA2D365000000000000020C /* BurstCache.swift in Sources */,
+				AAA2D365000000000000020D /* BurstFusion.swift in Sources */,
+				AAA2D365000000000000020E /* BurstExport.swift in Sources */,
 				E1F0A2172909D80D00AB127E /* dng_orientation.cpp in Sources */,
 				E1F0A2182909D80D00AB127E /* dng_image.cpp in Sources */,
 				E1F0A2192909D80D00AB127E /* jdmarker.c in Sources */,

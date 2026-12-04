@@ -30,7 +30,7 @@ let forward_fft_state   = create_pipeline(with_function_name: "forward_fft",    
 /// The shift is equal to to the tile size used in the merging process, which later translates into tile\_size\_merge/2 when each color channel is processed independently.
 ///
 /// Currently only supports Bayer raw files
-func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mosaic_pattern_width: Int, search_distance: Int, tile_size: Int, noise_reduction: Double, uniform_exposure: Bool, exposure_bias: [Int], white_level: Int, black_level: [[Int]], color_factors: [[Double]], textures: [MTLTexture], hotpixel_weight_texture: MTLTexture, final_texture: MTLTexture, shared: BurstIntermediates?, cleaner: BackgroundCleaner? = nil, staticDetail: Bool = false, postMergeGain: Bool = true) throws {
+func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mosaic_pattern_width: Int, search_distance: Int, tile_size: Int, noise_reduction: Double, uniform_exposure: Bool, exposure_bias: [Int], white_level: Int, black_level: [[Int]], color_factors: [[Double]], textures: [MTLTexture], hotpixel_weight_texture: MTLTexture, final_texture: MTLTexture, alignmentCache: BurstAlignmentCache?, geometry: CleanGeometry?, cleaner: BackgroundCleaner? = nil, staticDetail: Bool = false, postMergeGain: Bool = true) throws {
     print("Merging in the frequency domain...")
     
     // The tile size for merging in frequency domain is set to 8x8 for all tile sizes used for alignment. The smaller tile size leads to a reduction of artifacts at specular highlights at the expense of a slightly reduced suppression of low-frequency noise in the shadows. The fixed value of 8 is supported by the highly-optimized fast Fourier transform. A slow, but easier to understand discrete Fourier transform is also provided for values larger than 8.
@@ -146,23 +146,21 @@ func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mo
         let final_texture_ft = copy_texture(ref_texture_ft)
         
         // Pass three is unshifted in both axes. Track just its compact displacement fields.
-        let cleanGeometry = cleaner?.geometry
         let passPadding = SIMD2(Int32(pad_left), Int32(pad_top))
         if i == 3 {
-            cleanGeometry?.padding = passPadding
-            if shared?.sharesHQBase == true { shared?.hqPadding = passPadding }
+            geometry?.padding = passPadding
         }
         var prepared = [Int: TileAlignment]()
         var guided = cleaner?.guidedPasses[i]
         if let cleaner = cleaner, (cleaner.mode.usesGuide && guided == nil) || (staticDetail && cleaner.staticGuide == nil) {
             for f in textures.indices where f != ref_idx {
                 let key = FrameAlignmentKey(frame: f, reference: ref_idx, pass: .frequency(i))
-                if let cached = shared?.alignment.fields[key] { prepared[f] = cached; continue }
+                if let cached = alignmentCache?.fields[key] { prepared[f] = cached; continue }
                 let source = prepare_texture(textures[f], hotpixel_weight_texture, pad_left, pad_right, pad_top, pad_bottom,
                                              exposure_bias[ref_idx] - exposure_bias[f], black_level[f], mosaic_pattern_width)
                 let mean = Double(black_level[f].reduce(0,+))/Double(black_level[f].count)
                 prepared[f] = alignmentField(ref_pyramid, source, downscale_factor_array, tile_size_array, search_dist_array,
-                                             exposure_bias[f] == exposure_bias[ref_idx], mean, color_factors[f], key: key, shared: shared)
+                                             exposure_bias[f] == exposure_bias[ref_idx], mean, color_factors[f], key: key, cache: alignmentCache)
             }
             if staticDetail {
                 try cleaner.prepareStaticGuide(prepared, padding: passPadding)
@@ -186,12 +184,11 @@ func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mo
             let key = FrameAlignmentKey(frame: comp_idx, reference: ref_idx, pass: .frequency(i))
             let field = guided?[comp_idx] ?? prepared[comp_idx] ?? alignmentField(
                 ref_pyramid, comp_texture, downscale_factor_array, tile_size_array, search_dist_array,
-                exposure_bias[comp_idx] == exposure_bias[ref_idx], black_level_mean, color_factors[comp_idx], key: key, shared: shared)
+                exposure_bias[comp_idx] == exposure_bias[ref_idx], black_level_mean, color_factors[comp_idx], key: key, cache: alignmentCache)
             let aligned = warp_texture(comp_texture, field.vectors, field.layout, downscale_factor_array[0])
             var aligned_texture_rgba = convert_to_rgba(aligned, crop_merge_x, crop_merge_y)
             if i == 3 {
-                cleanGeometry?.fields[key] = field
-                if shared?.sharesHQBase == true { shared?.hqMotionFields[key] = field }
+                geometry?.fields[key] = field
             }
             // calculate exposure factor between reference texture and aligned texture
             let exposure_factor = pow(2.0, (Double(exposure_bias[comp_idx]-exposure_bias[ref_idx])/100.0))
@@ -228,7 +225,7 @@ func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mo
             let aligned_texture_ft = forward_ft(aligned_texture_rgba, tile_info_merge)
             let phaseKey = FrequencyPhaseKey(alignment: key, guided: guided?[comp_idx] != nil, staticDetail: detailMerge != nil)
             let phases = frequencyPhaseIndices(ref_texture_ft, aligned_texture_ft, tiles: tile_info_merge,
-                                               shifts: detailMerge?.1, key: phaseKey, cache: shared?.alignment)
+                                               shifts: detailMerge?.1, key: phaseKey, cache: alignmentCache)
             
             // adapt max motion norm for images with bracketed exposure
             let max_motion_norm_exposure = (uniform_exposure ? max_motion_norm : min(4.0, exposure_factor)*sqrt(max_motion_norm))

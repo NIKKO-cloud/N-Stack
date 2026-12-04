@@ -3,9 +3,41 @@ import Darwin
 import Foundation
 
 struct PreparedInputs {
+    let sources: [URL]
     let dngs: [URL]
     let keys: [String]
     var fingerprint: String { SHA256.hash(data: Data(keys.joined(separator: "\0").utf8)).map { String(format: "%02x", $0) }.joined() }
+
+    func validate() throws {
+        guard RawInputCache.matches(sources, prepared: self) else { throw AlignmentError.source_changed }
+    }
+}
+
+struct RawBurst {
+    let inputs: PreparedInputs
+    let images: LoadedBurstImages
+    let exposure: (uniform: Bool, bias: [Int], reference: Int)
+
+    init(_ inputs: PreparedInputs, images: LoadedBurstImages) {
+        self.inputs = inputs
+        self.images = images
+        exposure = burstExposure(images)
+    }
+}
+
+private func burstExposure(_ images: LoadedBurstImages) -> (uniform: Bool, bias: [Int], reference: Int) {
+    let bias = images.exposureBias
+    if let darkest = bias.min(), bias.contains(where: { $0 != darkest }) {
+        return (false, bias, bias.firstIndex(of: darkest)!)
+    }
+    // Manual changes to ISO or shutter can produce a bracket with identical EV tags.
+    let times = images.exposureTimes
+    if times.allSatisfy({ $0.isFinite && $0 > 0 }), times.contains(where: { abs($0 - times[0]) > 1e-12 }) {
+        let shortest = times.min()!
+        let relative = times.map { Int(round((log2($0 / shortest) - 2.0) * 100)) }
+        return (false, relative, times.firstIndex(of: shortest)!)
+    }
+    return (true, bias, bias.count / 2)
 }
 
 enum RawInputCache {
@@ -50,7 +82,7 @@ enum RawInputCache {
         guard urls.allSatisfy({ $0.pathExtension.lowercased() == ext }) else { throw AlignmentError.inconsistent_extensions }
         let entries = try urls.map(entry(for:))
         let keys = entries.map(\.key)
-        guard ext != "dng" else { return PreparedInputs(dngs: urls, keys: keys) }
+        guard ext != "dng" else { return PreparedInputs(sources: urls, dngs: urls, keys: keys) }
 
         let root = try cacheDirectory()
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -104,7 +136,7 @@ enum RawInputCache {
             pinned[item.key] = destination
         }
         if !missing.isEmpty { trim(root, keeping: protected) }
-        return PreparedInputs(dngs: keys.map { pinned[$0]! }, keys: keys)
+        return PreparedInputs(sources: urls, dngs: keys.map { pinned[$0]! }, keys: keys)
     }
 
     private static func fill(_ missing: [Entry], at root: URL, workspace: URL, serialRetry: Bool = false) throws {

@@ -34,24 +34,20 @@ struct PairSettings: Codable {
     let bitDepth: String?
     let postMergeGain: Bool?
 
-    func resolved(using defaults: WorkerSettings) throws -> MergeRecipe {
-        let exposure = exposure ?? defaults.exposure
-        let bitDepth = bitDepth ?? defaults.bitDepth
-        let settings = MergeRecipe(algorithm: algorithm, staticDetail: staticDetail,
-            tile: tile ?? defaults.tile, search: search ?? defaults.search,
-            exposure: exposure, bitDepth: exposure == "Off" ? "Native" : bitDepth,
-            postMergeGain: algorithm == "Fast" || (postMergeGain ?? defaults.postMergeGain ?? true))
-        guard ["Fast", "Higher quality", "Motion-safe HQ", "Clean background"].contains(algorithm),
-              !staticDetail || ["Higher quality", "Motion-safe HQ"].contains(algorithm),
-              tile_size_dict[settings.tile] != nil, search_distance_dict[settings.search] != nil,
-              WorkerSettings.exposures.contains(exposure), ["Native", "16Bit"].contains(bitDepth)
+    func resolved(using defaults: MergeRecipe) throws -> MergeRecipe {
+        guard let method = MergeAlgorithm(rawValue: algorithm), !staticDetail || method.supportsStaticDetail,
+              let tile = AlignmentSize(rawValue: tile ?? defaults.tile.rawValue),
+              let search = AlignmentSize(rawValue: search ?? defaults.search.rawValue),
+              let exposure = ExposureControl(rawValue: exposure ?? defaults.exposure.rawValue),
+              let bitDepth = OutputBitDepth(rawValue: bitDepth ?? defaults.bitDepth.rawValue)
         else { throw WorkerProblem("Invalid processing settings for algorithm A or B.") }
-        return settings
+        return MergeRecipe(algorithm: method, staticDetail: staticDetail, tile: tile, search: search,
+            exposure: exposure, bitDepth: exposure == .off ? .native : bitDepth,
+            postMergeGain: method == .fast || (postMergeGain ?? defaults.postMergeGain))
     }
 }
 
 struct WorkerSettings: Codable {
-    static let exposures = ["Off", "LinearFullRange", "Linear1EV", "Curve0EV", "Curve1EV"]
     var mode: String
     var strength: Int
     let from: Int
@@ -71,37 +67,37 @@ struct WorkerSettings: Codable {
     var algorithmPair: [PairSettings]?
 
     func options() throws -> BurstOptions {
-        let sizes = ["Small", "Medium", "Large"]
         guard ["single", "compare", "algorithms"].contains(mode), (1...23).contains(strength),
               (1...22).contains(from), (from...22).contains(to), (1...22).contains(step),
-              sizes.contains(tile), sizes.contains(search),
-              Self.exposures.contains(exposure),
-              ["Native", "16Bit"].contains(bitDepth) else { throw WorkerProblem("Invalid processing settings.") }
+              let tile = AlignmentSize(rawValue: tile), let search = AlignmentSize(rawValue: search),
+              let exposure = ExposureControl(rawValue: exposure), let depth = OutputBitDepth(rawValue: bitDepth)
+        else { throw WorkerProblem("Invalid processing settings.") }
         let selected = mode == "compare" ? NoiseRange(start: from, end: to, step: step).levels : [strength]
         let motion = motionProtection ?? false
         let detail = staticDetail ?? false
         let gain = postMergeGain ?? true
+        let method = MergeAlgorithm(rawValue: algorithm)
+        let recipe = MergeRecipe(algorithm: motion ? .motionHQ : method ?? .fast, staticDetail: detail,
+                                 tile: tile, search: search, exposure: exposure, bitDepth: depth, postMergeGain: gain)
         guard referenceIndex.map({ $0 >= 0 }) ?? true, sourceFingerprint.map({ $0.count == 64 }) ?? true
         else { throw WorkerProblem("Invalid burst reference.") }
         var resolvedPair: [MergeRecipe]?
         if mode == "algorithms" {
             guard (1...22).contains(strength), let pair = algorithmPair, pair.count == 2
             else { throw WorkerProblem("Choose two different algorithm settings and one denoising level from 1 to 22.") }
-            let variants = try pair.map { try $0.resolved(using: self) }
+            let variants = try pair.map { try $0.resolved(using: recipe) }
             guard variants[0] != variants[1]
             else { throw WorkerProblem("Choose two different algorithm settings and one denoising level from 1 to 22.") }
             resolvedPair = variants
         } else {
-            guard algorithmPair == nil, ["Fast", "Higher quality", "Clean background"].contains(algorithm),
-                  !(motion || detail) || algorithm == "Higher quality",
-                  !selected.contains(23) || !(motion || detail || !gain || algorithm == "Clean background"),
-                  gain || algorithm != "Fast", referenceIndex == nil || algorithm != "Clean background"
+            guard algorithmPair == nil, let method, [.fast, .hq, .clean].contains(method),
+                  !(motion || detail) || method == .hq,
+                  !selected.contains(23) || !(motion || detail || !gain || method == .clean),
+                  gain || method != .fast, referenceIndex == nil || method != .clean
             else { throw WorkerProblem("These options require an aligned HQ strength of 1 to 22. Clean background chooses its own reference.") }
         }
-        return BurstOptions(levels: selected, staticDetail: detail, compare: mode != "single",
-                            algorithm: motion ? "Motion-safe HQ" : algorithm, tile: tile, search: search,
-                            exposure: exposure, bitDepth: bitDepth, compareWithOriginal: false,
-                            referenceIndex: referenceIndex, sourceFingerprint: sourceFingerprint, postMergeGain: gain,
+        return BurstOptions(levels: selected, recipe: recipe, compare: mode != "single", compareWithOriginal: false,
+                            referenceIndex: referenceIndex, sourceFingerprint: sourceFingerprint,
                             algorithmPair: resolvedPair)
     }
 }
@@ -294,7 +290,7 @@ private final class BurstWorker {
     private func fail(_ request: WorkerRequest, _ error: Error) {
         var reply: [String: Any] = ["id": request.id, "error": BurstRun.failureText(error)]
         switch error {
-        case AlignmentError.invalid_reference: reply["errorCode"] = "burstChanged"
+        case AlignmentError.invalid_reference, AlignmentError.source_changed: reply["errorCode"] = "burstChanged"
         case AlignmentError.invalid_static_detail_burst: reply["errorCode"] = "invalidStaticDetail"
         case AlignmentError.invalid_clean_burst: reply["errorCode"] = "invalidClean"
         case AlignmentError.invalid_motion_burst: reply["errorCode"] = "invalidMotion"
@@ -302,6 +298,7 @@ private final class BurstWorker {
         case AlignmentError.less_than_two_images: reply["errorCode"] = "tooFewFrames"
         case AlignmentError.inconsistent_extensions: reply["errorCode"] = "mixedFormats"
         case AlignmentError.inconsistent_resolutions: reply["errorCode"] = "mixedDimensions"
+        case AlignmentError.inconsistent_mosaic: reply["errorCode"] = "mixedSensorLayout"
         case AlignmentError.missing_dng_converter: reply["errorCode"] = "missingConverter"
         default: break
         }

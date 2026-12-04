@@ -9,6 +9,7 @@ const chineseErrors = {
   tooFewFrames: '请选择同一次连拍的至少两张 RAW。',
   mixedFormats: '同一组连拍的文件格式须一致。',
   mixedDimensions: '同一组连拍的像素尺寸须一致。',
+  mixedSensorLayout: '同一组连拍的 RAW 须使用相同的传感器色彩排列。',
   missingConverter: '处理这类相机 RAW 需要先安装 Adobe DNG Converter。'
 };
 

@@ -27,18 +27,48 @@ struct FileRevision: Equatable {
 
 // Stage on the destination volume if necessary. Readers see either complete
 // version and a failed copy leaves an existing result intact.
-func publishDNG(_ source: URL, at destination: URL) throws {
-    if rename(source.path, destination.path) == 0 { return }
-    let error = errno
-    guard error == EXDEV else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+@discardableResult
+func publishDNG(_ source: URL, at destination: URL, preserveExisting: Bool = false) throws -> URL {
     let fm = FileManager.default
-    let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
-                             appropriateFor: destination.deletingLastPathComponent(), create: true)
-    defer { try? fm.removeItem(at: staging) }
-    let local = staging.appendingPathComponent("complete.dng")
-    try fm.copyItem(at: source, to: local)
-    guard rename(local.path, destination.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-    try? fm.removeItem(at: source)
+    let directory = destination.deletingLastPathComponent()
+    func commit(_ staged: URL) throws -> URL {
+        if !preserveExisting {
+            guard rename(staged.path, destination.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return destination
+        }
+        let stem = destination.deletingPathExtension().lastPathComponent
+        var target = destination
+        var number = 2
+        while true {
+            if renamex_np(staged.path, target.path, UInt32(RENAME_EXCL)) == 0 { return target }
+            let error = errno
+            if error == ENOTSUP {
+                // FileManager also refuses to replace a destination on older volumes.
+                do {
+                    try fm.moveItem(at: staged, to: target)
+                    return target
+                } catch let error as CocoaError where error.code == .fileWriteFileExists {}
+            } else if error != EEXIST {
+                throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
+            }
+            target = directory.appendingPathComponent("\(stem) \(number)").appendingPathExtension(destination.pathExtension)
+            number += 1
+        }
+    }
+
+    do { return try commit(source) }
+    catch let error as POSIXError where error.code == .EXDEV {
+        let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                 appropriateFor: directory, create: true)
+        defer { try? fm.removeItem(at: staging) }
+        let local = staging.appendingPathComponent("complete.dng")
+        try fm.copyItem(at: source, to: local)
+        let saved = try commit(local)
+        try? fm.removeItem(at: source)
+        return saved
+    }
 }
 
 // Closing the descriptor (including process death) releases the lock.

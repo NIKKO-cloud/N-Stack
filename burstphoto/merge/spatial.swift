@@ -12,7 +12,7 @@ let compute_merge_weight_state  = create_pipeline(with_function_name: "compute_m
 /// Convenience function for the spatial merging approach
 ///
 /// Supports non-Bayer raw files
-func align_merge_spatial_domain(progress: ProcessingProgress, ref_idx: Int, mosaic_pattern_width: Int, search_distance: Int, tile_size: Int, noise_reduction: Double, uniform_exposure: Bool, exposure_bias: [Int], black_level: [[Int]], color_factors: [[Double]], textures: [MTLTexture], hotpixel_weight_texture: MTLTexture, final_texture: MTLTexture, shared: BurstIntermediates?) throws {
+func align_merge_spatial_domain(progress: ProcessingProgress, ref_idx: Int, mosaic_pattern_width: Int, search_distance: Int, tile_size: Int, noise_reduction: Double, uniform_exposure: Bool, exposure_bias: [Int], black_level: [[Int]], color_factors: [[Double]], textures: [MTLTexture], hotpixel_weight_texture: MTLTexture, final_texture: MTLTexture, alignmentCache: BurstAlignmentCache?) throws {
     print("Merging in the spatial domain...")
     
     let kernel_size = Int(16) // kernel size of binomial filtering used for blurring the image
@@ -82,7 +82,7 @@ func align_merge_spatial_domain(progress: ProcessingProgress, ref_idx: Int, mosa
         // align comparison texture
         let aligned_texture = crop_texture(
             align_texture(ref_pyramid, comp_texture, downscale_factor_array, tile_size_array, search_dist_array, (exposure_bias[comp_idx]==exposure_bias[ref_idx]), black_level_mean, color_factors[comp_idx],
-                          key: FrameAlignmentKey(frame: comp_idx, reference: ref_idx, pass: .spatial), shared: shared),
+                          key: FrameAlignmentKey(frame: comp_idx, reference: ref_idx, pass: .spatial), cache: alignmentCache),
             pad_align_x, pad_align_x,
             pad_align_y, pad_align_y
         )

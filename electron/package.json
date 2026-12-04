@@ -1,7 +1,7 @@
 {
   "name": "n-stack",
   "productName": "N Stack",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "Stack and compare RAW burst photos.",
   "license": "GPL-3.0-only",
   "type": "module",

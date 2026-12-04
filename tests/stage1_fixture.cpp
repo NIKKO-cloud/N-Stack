@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
         code = 1;
     }
     if (code == 0 && write)
-      code = write_dng_to_disk(argv[2], argv[4], &pixels, -1);
+      code = write_dng_to_disk(argv[2], argv[4], pixels, w, h, -1);
     if (code == 0) {
       std::printf("%d %d %d", w, h, white);
       for (float x : noise)
